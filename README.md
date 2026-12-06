@@ -137,7 +137,7 @@ Supports native 64-bit VST 2.4 DLLs, including 98 pre-bundled studio plugins in 
 
 - **Themes:** Light (native Windows desktop look) and Dark themes.
 - **Localization:** instant switching between English and Russian.
-- **System Tray (`EqualizerTray.exe`):** minimize-to-tray lifecycle, bridge status toggle, Windows autostart configuration, and `audiodg.exe` restart helper.
+- **System Tray (Native Win32):** minimize-to-tray lifecycle, bridge status toggle, Windows autostart configuration, and `audiodg.exe` restart helper built directly into `EqualizerFD-Craft.exe`.
 - **Auto-Updater:** checks GitHub Releases via `/api/update/check` using `CARGO_PKG_VERSION`, offering both lightweight updates (without re-downloading VST plugins) and the full setup installer.
 
 ### Application Setup (Discord, Steam, Telegram, OBS Studio)
@@ -308,7 +308,7 @@ Equalizer FD CRAFT перехватывает входной сигнал физ
 
 - **Темы оформления:** Светлая (классическая Windows) и Тёмная.
 - **Локализация:** переключение между русским и английским языками (`Язык`).
-- **Системный трей (`EqualizerTray.exe`):** сворачивание в трей при закрытии, управление мостом, автозапуском Windows (`Автозагрузка при старте Windows`) и перезапуском аудиослужбы `audiodg.exe`.
+- **Системный трей (Native Win32):** сворачивание в трей при закрытии, управление мостом, автозапуском Windows (`Автозагрузка при старте Windows`) и перезапуском аудиослужбы `audiodg.exe` непосредственно из `EqualizerFD-Craft.exe`.
 - **Автообновление:** встроенная проверка новых релизов в GitHub Releases через `/api/update/check` (версия приложения привязана к `CARGO_PKG_VERSION`), с поддержкой быстрого обновления без повторной загрузки VST-пакета и полного установщика.
 
 ### Настройка в Discord, Steam, Telegram и OBS Studio

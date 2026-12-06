@@ -1359,7 +1359,7 @@ if (window.ResizeObserver && canvasWrapEl) {
 }
 
 // --- Biquad Audio Math ---
-function evaluateBiquadDb(type, fc, gainDb, q, freqHz) {
+function computeBiquadCoeffs(type, fc, gainDb, q) {
   const w0 = 2.0 * Math.PI * fc / SAMPLE_RATE;
   const cosW0 = Math.cos(w0);
   const sinW0 = Math.sin(w0);
@@ -1421,24 +1421,29 @@ function evaluateBiquadDb(type, fc, gainDb, q, freqHz) {
       a2 = 1.0 - alpha;
       break;
     default:
-      return 0.0;
+      return null;
   }
 
-  b0 /= a0; b1 /= a0; b2 /= a0; a1 /= a0; a2 /= a0;
+  const invA0 = 1.0 / a0;
+  return { b0: b0 * invA0, b1: b1 * invA0, b2: b2 * invA0, a1: a1 * invA0, a2: a2 * invA0 };
+}
 
+function evaluateBiquadWithTrig(c, cosW, sinW, cos2W, sin2W) {
+  const numRe = c.b0 + c.b1 * cosW + c.b2 * cos2W;
+  const numIm = -c.b1 * sinW - c.b2 * sin2W;
+  const denRe = 1.0 + c.a1 * cosW + c.a2 * cos2W;
+  const denIm = -c.a1 * sinW - c.a2 * sin2W;
+  const magSq = (numRe * numRe + numIm * numIm) / Math.max(denRe * denRe + denIm * denIm, 1e-12);
+  return 10.0 * Math.log10(Math.max(magSq, 1e-12));
+}
+
+function evaluateBiquadDb(type, fc, gainDb, q, freqHz) {
+  const c = computeBiquadCoeffs(type, fc, gainDb, q);
+  if (!c) return 0.0;
   const w = 2.0 * Math.PI * freqHz / SAMPLE_RATE;
   const cosW = Math.cos(w);
   const sinW = Math.sin(w);
-  const cos2W = Math.cos(2.0 * w);
-  const sin2W = Math.sin(2.0 * w);
-
-  const numRe = b0 + b1 * cosW + b2 * cos2W;
-  const numIm = -b1 * sinW - b2 * sin2W;
-  const denRe = 1.0 + a1 * cosW + a2 * cos2W;
-  const denIm = -a1 * sinW - a2 * sin2W;
-
-  const magLin = Math.sqrt((numRe * numRe + numIm * numIm) / Math.max(denRe * denRe + denIm * denIm, 1e-12));
-  return 20.0 * Math.log10(Math.max(magLin, 1e-6));
+  return evaluateBiquadWithTrig(c, cosW, sinW, 2.0 * cosW * cosW - 1.0, 2.0 * sinW * cosW);
 }
 
 // Logarithmic Coordinates
@@ -1579,6 +1584,8 @@ let _cachedRtaGrad = null;
 let _cachedRtaGradKey = '';
 let _cachedColFreqs = null;
 let _cachedColFreqKey = '';
+let _cachedColTrig = null;
+let _cachedColLog2 = null;
 let _cachedRtaX = null;
 let _cachedRtaXKey = '';
 let _lastMetricsKey = '';
@@ -1594,10 +1601,25 @@ function getColFreqLookup(w) {
   if (_cachedColFreqs && _cachedColFreqKey === key) return _cachedColFreqs;
   const count = Math.floor(w / 2) + 1;
   const lut = new Float32Array(count);
+  const trig = new Float32Array(count * 4);
+  const log2Lut = new Float32Array(count);
+  const twoPiOverSr = (2.0 * Math.PI) / SAMPLE_RATE;
   for (let i = 0, x = 0; i < count; i++, x += 2) {
-    lut[i] = xToF(x, w);
+    const f = xToF(x, w);
+    lut[i] = f;
+    log2Lut[i] = Math.log2(f);
+    const omega = f * twoPiOverSr;
+    const cosW = Math.cos(omega);
+    const sinW = Math.sin(omega);
+    const base = i * 4;
+    trig[base] = cosW;
+    trig[base + 1] = sinW;
+    trig[base + 2] = 2.0 * cosW * cosW - 1.0;
+    trig[base + 3] = 2.0 * sinW * cosW;
   }
   _cachedColFreqs = lut;
+  _cachedColTrig = trig;
+  _cachedColLog2 = log2Lut;
   _cachedColFreqKey = key;
   return lut;
 }
@@ -1668,40 +1690,46 @@ function rebuildEqOverlayCache(w, h, isDark) {
   ectx.clearRect(0, 0, w, h);
 
   const colFreqs = getColFreqLookup(w);
+  const colTrig = _cachedColTrig;
+  const colLog2 = _cachedColLog2;
   const nCols = colFreqs.length;
 
   // Individual filter bandwidth underlay (hover/drag/select)
   const activeFocus = window.activeDragNode || window.selectedNode || window.hoveredNode;
   if (activeFocus && activeFocus.filter && activeFocus.filter.enabled) {
     const focusFlt = activeFocus.filter;
-    const zeroY = dbToY(0, h);
-    ectx.save();
-    ectx.beginPath();
-    ectx.moveTo(0, zeroY);
-    for (let i = 0, px = 0; i < nCols; i++, px += 2) {
-      const fDb = evaluateBiquadDb(focusFlt.type, focusFlt.fc, focusFlt.gain, focusFlt.q, colFreqs[i]);
-      ectx.lineTo(px, dbToY(fDb, h));
+    const focusCoeffs = computeBiquadCoeffs(focusFlt.type, focusFlt.fc, focusFlt.gain, focusFlt.q);
+    if (focusCoeffs) {
+      const zeroY = dbToY(0, h);
+      ectx.save();
+      ectx.beginPath();
+      ectx.moveTo(0, zeroY);
+      for (let i = 0, px = 0; i < nCols; i++, px += 2) {
+        const tb = i * 4;
+        const fDb = evaluateBiquadWithTrig(focusCoeffs, colTrig[tb], colTrig[tb + 1], colTrig[tb + 2], colTrig[tb + 3]);
+        ectx.lineTo(px, dbToY(fDb, h));
+      }
+      ectx.lineTo(w, zeroY);
+      ectx.closePath();
+      if (isDark) {
+        ectx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+        ectx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+      } else {
+        ectx.fillStyle = 'rgba(2, 132, 199, 0.16)';
+        ectx.strokeStyle = 'rgba(0, 210, 255, 0.65)';
+      }
+      ectx.lineWidth = 1.2;
+      ectx.fill();
+      ectx.stroke();
+      ectx.restore();
     }
-    ectx.lineTo(w, zeroY);
-    ectx.closePath();
-    if (isDark) {
-      ectx.fillStyle = 'rgba(255, 255, 255, 0.12)';
-      ectx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-    } else {
-      ectx.fillStyle = 'rgba(2, 132, 199, 0.16)';
-      ectx.strokeStyle = 'rgba(0, 210, 255, 0.65)';
-    }
-    ectx.lineWidth = 1.2;
-    ectx.fill();
-    ectx.stroke();
-    ectx.restore();
   }
 
-  // Flatten enabled DSP blocks once before column loop (zero per-pixel allocations)
+  // Flatten enabled DSP blocks & precompute biquad coefficients once before column loop
   const tab = getActiveTab();
   const currentBlocks = tab ? tab.blocks : [];
   let preampTotal = 0.0;
-  const activeParamFilters = [];
+  const activeFilterCoeffs = [];
   const activeGeqs = [];
   for (let bi = 0; bi < currentBlocks.length; bi++) {
     const b = currentBlocks[bi];
@@ -1710,13 +1738,26 @@ function rebuildEqOverlayCache(w, h, isDark) {
       preampTotal += b.gain;
     } else if (b.kind === 'parametric' && b.filters) {
       for (let fi = 0; fi < b.filters.length; fi++) {
-        if (b.filters[fi].enabled) activeParamFilters.push(b.filters[fi]);
+        const flt = b.filters[fi];
+        if (flt.enabled) {
+          const coeffs = computeBiquadCoeffs(flt.type, flt.fc, flt.gain, flt.q);
+          if (coeffs) activeFilterCoeffs.push(coeffs);
+        }
       }
     } else if ((b.kind === 'graphiceq15' || b.kind === 'graphiceq31') && b.bands) {
-      activeGeqs.push({
-        bandwidth: b.kind === 'graphiceq31' ? 0.4 : 0.8,
-        bands: b.bands
-      });
+      const nonZeroBands = [];
+      for (let k = 0; k < b.bands.length; k++) {
+        if (b.bands[k].gain !== 0) {
+          nonZeroBands.push({ log2F: Math.log2(b.bands[k].f), gain: b.bands[k].gain });
+        }
+      }
+      if (nonZeroBands.length > 0) {
+        activeGeqs.push({
+          invBw: 1.0 / (b.kind === 'graphiceq31' ? 0.4 : 0.8),
+          bw: b.kind === 'graphiceq31' ? 0.4 : 0.8,
+          bands: nonZeroBands
+        });
+      }
     }
   }
 
@@ -1728,23 +1769,47 @@ function rebuildEqOverlayCache(w, h, isDark) {
   ectx.lineWidth = 2.0;
   ectx.beginPath();
 
-  const pLen = activeParamFilters.length;
+  const pLen = activeFilterCoeffs.length;
   const gLen = activeGeqs.length;
   for (let i = 0, x = 0; i < nCols; i++, x += 2) {
     const f = colFreqs[i];
+    const tb = i * 4;
+    const cosW = colTrig[tb];
+    const sinW = colTrig[tb + 1];
+    const cos2W = colTrig[tb + 2];
+    const sin2W = colTrig[tb + 3];
+
     let totalDb = preampTotal;
-    for (let fi = 0; fi < pLen; fi++) {
-      const flt = activeParamFilters[fi];
-      totalDb += evaluateBiquadDb(flt.type, flt.fc, flt.gain, flt.q, f);
+    if (pLen > 0) {
+      let magSqProd = 1.0;
+      for (let fi = 0; fi < pLen; fi++) {
+        const c = activeFilterCoeffs[fi];
+        const numRe = c.b0 + c.b1 * cosW + c.b2 * cos2W;
+        const numIm = -c.b1 * sinW - c.b2 * sin2W;
+        const denRe = 1.0 + c.a1 * cosW + c.a2 * cos2W;
+        const denIm = -c.a1 * sinW - c.a2 * sin2W;
+        magSqProd *= Math.max((numRe * numRe + numIm * numIm) / Math.max(denRe * denRe + denIm * denIm, 1e-12), 1e-12);
+      }
+      if (magSqProd > 0 && Number.isFinite(magSqProd)) {
+        totalDb += 10.0 * Math.log10(magSqProd);
+      } else {
+        for (let fi = 0; fi < pLen; fi++) {
+          totalDb += evaluateBiquadWithTrig(activeFilterCoeffs[fi], cosW, sinW, cos2W, sin2W);
+        }
+      }
     }
-    for (let gi = 0; gi < gLen; gi++) {
-      const geq = activeGeqs[gi];
-      const bw = geq.bandwidth;
-      const bands = geq.bands;
-      for (let bi = 0; bi < bands.length; bi++) {
-        const octDist = Math.abs(Math.log2(f / bands[bi].f));
-        if (octDist < bw) {
-          totalDb += bands[bi].gain * (1.0 - (octDist / bw));
+    if (gLen > 0) {
+      const l2f = colLog2[i];
+      for (let gi = 0; gi < gLen; gi++) {
+        const geq = activeGeqs[gi];
+        const bw = geq.bw;
+        const invBw = geq.invBw;
+        const bands = geq.bands;
+        for (let bi = 0; bi < bands.length; bi++) {
+          const octDist = Math.abs(l2f - bands[bi].log2F);
+          if (octDist < bw) {
+            totalDb += bands[bi].gain * (1.0 - octDist * invBw);
+          }
         }
       }
     }
@@ -2054,10 +2119,13 @@ function debouncedRealtimeSave() {
 
 function findNodeAtCoord(x, y) {
   if (!Array.isArray(window.interactiveNodes)) return null;
-  for (const node of window.interactiveNodes) {
+  const nodes = window.interactiveNodes;
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
     const dx = x - node.x;
     const dy = y - node.y;
-    if (Math.hypot(dx, dy) <= node.radius) {
+    const r = node.radius;
+    if (dx * dx + dy * dy <= r * r) {
       return node;
     }
   }
@@ -2138,7 +2206,9 @@ if (curveTooltip) {
       renderAnalysis();
       renderCurveTooltip(activeNode);
       debouncedRealtimeSave();
-      showToast(flt.enabled ? `Фильтр P${activeNode.index} включен` : `Фильтр P${activeNode.index} отключен (Bypass)`);
+      showToast(flt.enabled
+        ? window.t('toasts.filterEnabled', { idx: activeNode.index }, `Фильтр P${activeNode.index} включен`)
+        : window.t('toasts.filterDisabled', { idx: activeNode.index }, `Фильтр P${activeNode.index} отключен (Bypass)`));
     } else if (btn.dataset.act === 'invert') {
       pushHistory();
       flt.gain = -flt.gain;
@@ -2146,7 +2216,8 @@ if (curveTooltip) {
       renderAnalysis();
       renderCurveTooltip(activeNode);
       debouncedRealtimeSave();
-      showToast(`Gain инвертирован: ${(flt.gain >= 0 ? '+' : '') + flt.gain.toFixed(1)} dB`);
+      const gainStr = (flt.gain >= 0 ? '+' : '') + flt.gain.toFixed(1);
+      showToast(window.t('toasts.filterGainInverted', { gain: gainStr }, `Gain инвертирован: ${gainStr} dB`));
     } else if (btn.dataset.act === 'delete') {
       pushHistory();
       const block = activeNode.block;
@@ -2158,7 +2229,7 @@ if (curveTooltip) {
       renderBlocks();
       renderAnalysis();
       debouncedRealtimeSave();
-      showToast(`Фильтр P${activeNode.index} удален`);
+      showToast(window.t('toasts.filterDeleted', { idx: activeNode.index }, `Фильтр P${activeNode.index} удален`));
     } else if (btn.dataset.type) {
       pushHistory();
       flt.type = btn.dataset.type;
@@ -2166,7 +2237,7 @@ if (curveTooltip) {
       renderAnalysis();
       renderCurveTooltip(activeNode);
       debouncedRealtimeSave();
-      showToast(`Тип фильтра: ${flt.type}`);
+      showToast(window.t('toasts.filterTypeChanged', { type: flt.type }, `Тип фильтра: ${flt.type}`));
     }
   });
 }
@@ -2499,6 +2570,12 @@ async function toggleSidetone(targetCapture, targetRender, mode = 'toggle') {
       })
     });
     const data = await res.json();
+    if (data.status === 'error') {
+      window.isSidetoneActive = false;
+      updateSidetoneUI();
+      showToast(window.t('toasts.error', { msg: data.error || 'WASAPI error' }, `Ошибка: ${data.error}`), true);
+      return;
+    }
     window.isSidetoneActive = !!data.active;
     window.activeMonitoredCapture = data.capture || '';
     window.activeMonitoredRender = data.render || '';
@@ -2507,10 +2584,10 @@ async function toggleSidetone(targetCapture, targetRender, mode = 'toggle') {
     }
     updateSidetoneUI();
     showToast(window.isSidetoneActive
-      ? (window.t ? window.t('toasts.sidetoneOn', null, 'Мониторинг звука в наушники: Включен') : 'Мониторинг звука в наушники: Включен')
-      : (window.t ? window.t('toasts.sidetoneOff', null, 'Мониторинг звука: Выключен') : 'Мониторинг звука: Выключен'));
+      ? window.t('toasts.sidetoneOn', null, 'Мониторинг звука в наушники: Включен')
+      : window.t('toasts.sidetoneOff', null, 'Мониторинг звука: Выключен'));
   } catch (err) {
-    showToast('Ошибка переключения мониторинга звука', true);
+    showToast(window.t('toasts.sidetoneError', null, 'Ошибка переключения мониторинга звука'), true);
   }
 }
 
@@ -2519,12 +2596,16 @@ function toggleRta() {
   window.isRtaActive = !window.isRtaActive;
   const btn = document.getElementById('btnToggleRta');
   if (btn) {
-    btn.textContent = window.isRtaActive ? 'RTA Спектр [Вкл]' : 'RTA Спектр [Выкл]';
+    btn.textContent = window.isRtaActive
+      ? window.t('toasts.rtaButtonOn', null, 'RTA Спектр [Вкл]')
+      : window.t('toasts.rtaButtonOff', null, 'RTA Спектр [Выкл]');
     btn.classList.toggle('off', !window.isRtaActive);
   }
   ensureRtaLoop();
   renderAnalysis(false);
-  showToast(window.isRtaActive ? '60 FPS RTA спектроанализатор активирован' : 'RTA спектроанализатор приостановлен');
+  showToast(window.isRtaActive
+    ? window.t('toasts.rtaOn', null, '60 FPS RTA спектроанализатор активирован')
+    : window.t('toasts.rtaOff', null, 'RTA спектроанализатор приостановлен'));
 }
 
 
@@ -3602,6 +3683,7 @@ function showToast(message, isError = false) {
     toast.classList.add('hidden');
   }, 2400);
 }
+window.showToast = showToast;
 
 // --- Robust Device Selector Value Helper ---
 function setDeviceSelectorValue(sel, targetGuid) {
@@ -4104,21 +4186,34 @@ async function saveConfigToDisk(silent = false) {
     const data = await res.json();
     if (data.status === 'saved' || data.status === 'saved_local') {
       if (!silent) {
-        showToast(filename === 'config.txt' ? 'Конфигурация сохранена в Equalizer FD CRAFT' : `Файл ${filename} сохранен`);
+        showToast(filename === 'config.txt'
+          ? window.t('toasts.saved', null, 'Конфигурация сохранена в Equalizer FD CRAFT')
+          : window.t('toasts.savedFile', { name: filename }, `Файл ${filename} сохранен`));
       }
     }
   } catch (err) {
     if (!silent) {
-      showToast('Сохранено в локальной памяти браузера', true);
+      showToast(window.t('toasts.savedLocal', null, 'Сохранено в локальной памяти браузера'), true);
     }
   }
 }
 
+let _saveTabsTimer = null;
+function scheduleSaveTabsState() {
+  if (_saveTabsTimer) clearTimeout(_saveTabsTimer);
+  _saveTabsTimer = setTimeout(() => {
+    _saveTabsTimer = null;
+    saveTabsState();
+  }, 150);
+}
+
 function updateAll(recordHistory = true) {
   renderAnalysis();
-  rawConfigText.value = generateConfig();
+  if (rawConfigModal && !rawConfigModal.classList.contains('hidden')) {
+    rawConfigText.value = generateConfig();
+  }
   triggerSync();
-  saveTabsState();
+  scheduleSaveTabsState();
   if (recordHistory) {
     recordStateChange();
   }
@@ -4195,7 +4290,7 @@ document.querySelectorAll('.sub-menu button').forEach(btn => {
           { f: 6300, gain: 0 }, { f: 10000, gain: 0 }, { f: 16000, gain: 0 }
         ]
       });
-      showToast('Добавлен: Графический эквалайзер 15 полос');
+      showToast(window.t('toasts.blockAdded', { name: 'Graphic EQ 15' }, 'Добавлен: Графический эквалайзер 15 полос'));
     } else if (action === 'add-geq31') {
       tab.blocks.push({
         id: nextId(),
@@ -4216,25 +4311,25 @@ document.querySelectorAll('.sub-menu button').forEach(btn => {
           { f: 20000, gain: 0 }
         ]
       });
-      showToast('Добавлен: Графический эквалайзер 31 полоса');
+      showToast(window.t('toasts.blockAdded', { name: 'Graphic EQ 31' }, 'Добавлен: Графический эквалайзер 31 полоса'));
     } else if (action === 'add-vst-reagate') {
       tab.blocks.push(createVstBlock('reagate'));
-      showToast('Добавлен VST: ReaGate');
+      showToast(window.t('toasts.blockAdded', { name: 'VST ReaGate' }, 'Добавлен VST: ReaGate'));
     } else if (action === 'add-vst-reacomp') {
       tab.blocks.push(createVstBlock('reacomp'));
-      showToast('Добавлен VST: ReaComp');
+      showToast(window.t('toasts.blockAdded', { name: 'VST ReaComp' }, 'Добавлен VST: ReaComp'));
     } else if (action === 'add-vst-reafir') {
       tab.blocks.push(createVstBlock('reafir'));
-      showToast('Добавлен VST: ReaFIR');
+      showToast(window.t('toasts.blockAdded', { name: 'VST ReaFIR' }, 'Добавлен VST: ReaFIR'));
     } else if (action === 'add-vst-readelay') {
       tab.blocks.push(createVstBlock('readelay'));
-      showToast('Добавлен VST: ReaDelay');
+      showToast(window.t('toasts.blockAdded', { name: 'VST ReaDelay' }, 'Добавлен VST: ReaDelay'));
     } else if (action === 'add-vst-reaxcomp') {
       tab.blocks.push(createVstBlock('reaxcomp'));
-      showToast('Добавлен VST: ReaXcomp');
+      showToast(window.t('toasts.blockAdded', { name: 'VST ReaXcomp' }, 'Добавлен VST: ReaXcomp'));
     } else if (action === 'add-vst-basiq') {
       tab.blocks.push(createVstBlock('basiq'));
-      showToast('Добавлен VST: basiQ EQ');
+      showToast(window.t('toasts.blockAdded', { name: 'VST basiQ EQ' }, 'Добавлен VST: basiQ EQ'));
     } else if (action === 'add-vst-custom') {
       openCustomVstModal();
       return;
@@ -4248,7 +4343,7 @@ document.querySelectorAll('.sub-menu button').forEach(btn => {
       const effKey = action.replace('add-rc505-', '');
       if (RC505_CATALOG[effKey]) {
         tab.blocks.push(createRc505Block(effKey));
-        showToast(`Добавлен BOSS RC-505: ${RC505_CATALOG[effKey].title}`);
+        showToast(window.t('toasts.blockAdded', { name: `BOSS RC-505: ${RC505_CATALOG[effKey].title}` }, `Добавлен BOSS RC-505: ${RC505_CATALOG[effKey].title}`));
       }
     } else if (action === 'add-delay') {
       tab.blocks.push({
@@ -4258,7 +4353,7 @@ document.querySelectorAll('.sub-menu button').forEach(btn => {
         enabled: true,
         delay: 10.0
       });
-      showToast('Добавлен фильтр: Задержка (Delay)');
+      showToast(window.t('toasts.blockAdded', { name: 'Delay' }, 'Добавлен фильтр: Задержка (Delay)'));
     } else if (action === 'add-copy') {
       tab.blocks.push({
         id: nextId(),
@@ -4267,7 +4362,7 @@ document.querySelectorAll('.sub-menu button').forEach(btn => {
         enabled: true,
         assignments: 'L=L R=R'
       });
-      showToast('Добавлен фильтр: Копирование каналов (Copy)');
+      showToast(window.t('toasts.blockAdded', { name: 'Copy' }, 'Добавлен фильтр: Копирование каналов (Copy)'));
     }
 
     renderBlocks();
@@ -4426,7 +4521,9 @@ let minimizeToTrayOnClose = localStorage.getItem('eq_craft_minimize_to_tray') !=
 function updateMinimizeToTrayUI() {
   const chk = document.getElementById('chkMinimizeToTray');
   if (chk) {
-    chk.textContent = minimizeToTrayOnClose ? '[Вкл]' : '[Выкл]';
+    chk.textContent = minimizeToTrayOnClose
+      ? window.t('toasts.trayBtnOn', null, '[Вкл]')
+      : window.t('toasts.trayBtnOff', null, '[Выкл]');
   }
 }
 updateMinimizeToTrayUI();
@@ -4436,8 +4533,8 @@ document.getElementById('menuMinimizeToTray')?.addEventListener('click', () => {
   localStorage.setItem('eq_craft_minimize_to_tray', minimizeToTrayOnClose ? 'true' : 'false');
   updateMinimizeToTrayUI();
   showToast(minimizeToTrayOnClose
-    ? 'Сворачивание в трей при закрытии включено'
-    : 'Сворачивание в трей отключено (закрытие [X] завершит программу)'
+    ? window.t('toasts.trayMinOn', null, 'Сворачивание в трей при закрытии включено')
+    : window.t('toasts.trayMinOff', null, 'Сворачивание в трей отключено (закрытие [X] завершит программу)')
   );
 });
 
@@ -4462,7 +4559,7 @@ async function handleWindowClose() {
   if (minimizeToTrayOnClose) {
     try {
       await fetch('/api/window/hide', { method: 'POST' });
-      showToast('Приложение свернуто в системный трей');
+      showToast(window.t('toasts.hiddenToTray', null, 'Приложение свернуто в системный трей'));
     } catch (e) {
       exitApplication();
     }
@@ -4481,14 +4578,6 @@ window.addEventListener('keydown', (e) => {
   if (e.altKey && (e.key === 'F4' || e.keyCode === 115)) {
     e.preventDefault();
     handleWindowClose();
-  }
-});
-
-window.addEventListener('pagehide', () => {
-  if (!minimizeToTrayOnClose) {
-    try {
-      navigator.sendBeacon('/api/exit');
-    } catch (e) {}
   }
 });
 
@@ -4590,16 +4679,16 @@ document.getElementById('cfgSaveBtn')?.addEventListener('click', async () => {
     });
     const result = await res.json();
     if (result.status === 'ok') {
-      showToast(`Перехват успешно настроен для ${result.applied} устройств! audiodg перезапущен.`);
+      showToast(window.t('toasts.apoApplied', { count: result.applied }, `Перехват успешно настроен для ${result.applied} устройств! audiodg перезапущен.`));
       configuratorModal.classList.add('hidden');
       await populateDeviceDropdown();
     } else {
-      showToast(`Ошибка применения: ${result.errors?.join(', ') || 'Отказано в доступе'}`, true);
+      showToast(window.t('toasts.apoApplyError', { msg: result.errors?.join(', ') || 'Access denied' }, `Ошибка применения: ${result.errors?.join(', ') || 'Отказано в доступе'}`), true);
     }
   } catch (err) {
-    showToast('Сбой применения: запустите редактор от имени Администратора', true);
+    showToast(window.t('toasts.apoNeedAdmin', null, 'Сбой применения: запустите редактор от имени Администратора'), true);
   } finally {
-    saveBtn.textContent = 'Применить перехват';
+    saveBtn.textContent = window.t('configurator.btnApply', null, 'Применить перехват');
     saveBtn.disabled = false;
   }
 });
@@ -4613,12 +4702,12 @@ async function backupDevice(guid, epType) {
     });
     const data = await res.json();
     if (data.status === 'ok' || data.status === 'created') {
-      showToast(`Резервная копия реестра сохранена: ${data.file}`);
+      showToast(window.t('toasts.backupCreated', { file: data.file }, `Резервная копия реестра сохранена: ${data.file}`));
     } else {
-      showToast('Не удалось создать резервную копию', true);
+      showToast(window.t('toasts.backupFailed', null, 'Не удалось создать резервную копию'), true);
     }
   } catch (e) {
-    showToast('Ошибка выгрузки реестра', true);
+    showToast(window.t('toasts.backupError', null, 'Ошибка выгрузки реестра'), true);
   }
 }
 
@@ -5362,7 +5451,7 @@ async function startUpdate(option, isFull) {
     const result = await res.json();
     pollUpdateProgress();
   } catch (err) {
-    showToast('Ошибка запуска обновления: ' + err.message, true);
+    showToast(window.t('toasts.updateError', { msg: err.message }, 'Ошибка запуска обновления: ' + err.message), true);
     if (btnStartFastUpdate) btnStartFastUpdate.disabled = false;
     if (btnStartFullInstall) btnStartFullInstall.disabled = false;
   }
@@ -5412,9 +5501,9 @@ async function pollUpdateProgress() {
         updateProgressBar.style.background = '#10b981';
       }
       if (updateProgressPercent) updateProgressPercent.textContent = '100%';
-      if (updateProgressLabel) updateProgressLabel.textContent = data.message || 'Запуск программы установки...';
-      if (updateProgressSpeed) updateProgressSpeed.textContent = 'Запуск...';
-      showToast('Запуск программы установки... Приложение будет перезапущено.');
+      if (updateProgressLabel) updateProgressLabel.textContent = data.message || window.t('toasts.updateLaunching', null, 'Запуск программы установки...');
+      if (updateProgressSpeed) updateProgressSpeed.textContent = '...';
+      showToast(window.t('toasts.updateLaunching', null, 'Запуск программы установки... Приложение будет перезапущено.'));
       waitForServerRestart();
     } else if (data.status === 'error') {
       if (updateProgressBar) updateProgressBar.style.background = '#dc2626';
@@ -5640,19 +5729,24 @@ document.getElementById('menuAutostart')?.addEventListener('click', async () => 
     });
     const data = await res.json();
     if (data.status === 'ok') {
-      if (chk) chk.textContent = newStatus ? '[Вкл]' : '[Выкл]';
-      showToast(newStatus ? 'Автозагрузка с Windows включена' : 'Автозагрузка с Windows отключена');
+      if (chk) chk.textContent = newStatus ? window.t('toasts.trayBtnOn', null, '[Вкл]') : window.t('toasts.trayBtnOff', null, '[Выкл]');
+      showToast(newStatus ? window.t('toasts.autostartOn', null, 'Автозагрузка с Windows включена') : window.t('toasts.autostartOff', null, 'Автозагрузка с Windows отключена'));
     }
   } catch (e) {
-    showToast('Не удалось изменить настройки автозагрузки', true);
+    showToast(window.t('toasts.autostartError', null, 'Не удалось изменить настройки автозагрузки'), true);
   }
 });
 
 document.getElementById('menuElevate')?.addEventListener('click', async () => {
-  if (confirm('Перезапустить Equalizer FD CRAFT от имени Администратора для полного доступа к аудиодрайверам?')) {
+  if (confirm(window.t('toasts.elevateConfirm', null, 'Перезапустить Equalizer FD CRAFT от имени Администратора для полного доступа к аудиодрайверам?'))) {
     try {
-      await fetch('/api/elevate', { method: 'POST' });
-      window.close();
+      const res = await fetch('/api/elevate', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (data.status === 'elevating') {
+        window.close();
+      } else {
+        showToast(window.t('toasts.elevateCancelled', null, 'Запуск от имени Администратора отменён'));
+      }
     } catch (e) {}
   }
 });
@@ -5705,7 +5799,7 @@ function cutBlock() {
     renderBlocks();
     updateAll();
     pushHistory();
-    showToast("Блок вырезан в буфер");
+    showToast(window.t('toasts.blockCut', null, 'Блок вырезан в буфер'));
   }
 }
 
@@ -5714,7 +5808,7 @@ function copyBlock() {
   const idx = resolveTargetBlockIndex(tab);
   if (idx !== -1) {
     clipboardBlock = JSON.parse(JSON.stringify(tab.blocks[idx]));
-    showToast("Блок скопирован в буфер");
+    showToast(window.t('toasts.blockCopied', null, 'Блок скопирован в буфер'));
   }
 }
 
@@ -5731,7 +5825,7 @@ function pasteBlock() {
     renderBlocks();
     updateAll();
     pushHistory();
-    showToast("Блок вставлен из буфера");
+    showToast(window.t('toasts.blockPasted', null, 'Блок вставлен из буфера'));
   }
 }
 
@@ -5813,34 +5907,12 @@ document.getElementById('menuRegistryBackup')?.addEventListener('click', () => {
   }
 });
 
-// Menubar Language
+// Menubar Language (delegated to window.I18N which syncs /api/language and applies translations)
 function setAppLanguage(lang) {
-  const isEn = lang === 'en';
-  localStorage.setItem('resona_lang', lang);
-  const chkRu = document.getElementById('chkRu');
-  const chkEn = document.getElementById('chkEn');
-  if (chkRu) chkRu.textContent = isEn ? '' : '[+]';
-  if (chkEn) chkEn.textContent = isEn ? '[+]' : '';
-
-  const lblFile = document.getElementById('lblMenuFile');
-  const lblEdit = document.getElementById('lblMenuEdit');
-  const lblView = document.getElementById('lblMenuView');
-  const lblSettings = document.getElementById('lblMenuSettings');
-  const lblLang = document.getElementById('lblMenuLanguage');
-  const lblHelp = document.getElementById('lblMenuHelp');
-
-  if (lblFile) lblFile.textContent = isEn ? 'File' : 'Файл';
-  if (lblEdit) lblEdit.textContent = isEn ? 'Edit' : 'Правка';
-  if (lblView) lblView.textContent = isEn ? 'View' : 'Вид';
-  if (lblSettings) lblSettings.textContent = isEn ? 'Settings' : 'Настройки';
-  if (lblLang) lblLang.textContent = isEn ? 'Language' : 'Язык';
-  if (lblHelp) lblHelp.textContent = isEn ? 'Help' : 'Справка';
-
-  showToast(isEn ? 'Interface language: English' : 'Язык интерфейса: Русский');
+  if (window.I18N && typeof window.I18N.setLanguage === 'function') {
+    window.I18N.setLanguage(lang);
+  }
 }
-
-document.getElementById('langRu')?.addEventListener('click', () => setAppLanguage('ru'));
-document.getElementById('langEn')?.addEventListener('click', () => setAppLanguage('en'));
 
 // Menubar Help
 document.getElementById('menuAbout')?.addEventListener('click', openAboutModal);
@@ -6199,16 +6271,21 @@ if (btnToggleStream) {
     try {
       if (isLive) {
         await fetch('/api/stream/stop', { method: 'POST' });
-        showToast(window.t ? window.t('toasts.streamStopped') : 'WASAPI аудиомост остановлен');
+        showToast(window.t('toasts.streamStopped', null, 'WASAPI аудиомост остановлен'));
       } else {
         const tab = getActiveTab();
         const cap = tab ? tab.selectedDevice : 'Microphone';
-        await fetch('/api/stream/start', {
+        const res = await fetch('/api/stream/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ capture: cap, render: 'cable' })
         });
-        showToast(window.t ? window.t('toasts.streamActive') : 'WASAPI аудиомост запущен!');
+        const data = await res.json().catch(() => ({}));
+        if (data.status === 'error') {
+          showToast(window.t('toasts.streamStartError', { msg: data.error || 'WASAPI error' }, `Не удалось запустить аудиомост: ${data.error}`), true);
+        } else {
+          showToast(window.t('toasts.streamActive', null, 'WASAPI аудиомост запущен!'));
+        }
       }
       setTimeout(checkStreamStatus, 400);
     } catch (e) {

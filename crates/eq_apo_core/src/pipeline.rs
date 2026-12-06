@@ -4,7 +4,7 @@
 use crate::biquad::BiquadFilter;
 use crate::config::{ChannelId, ConfigDirective, ConfigFile};
 use crate::graphic_eq::{GraphicEQ, GraphicEqPoint};
-use crate::matrix::ChannelMatrix;
+use crate::matrix::{ChannelMatrix, StereoMatrixCoeffs};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +18,7 @@ pub struct FrequencyResponsePoint {
 pub struct ChannelProcessingChain {
     pub channel: ChannelId,
     pub preamp_gain_db: f64,
+    preamp_linear: f64,
     pub filters: Vec<BiquadFilter>,
     pub graphic_eqs: Vec<GraphicEQ>,
     pub delay_samples: usize,
@@ -30,16 +31,18 @@ impl ChannelProcessingChain {
         Self {
             channel,
             preamp_gain_db: 0.0,
+            preamp_linear: 1.0,
             filters: Vec::new(),
             graphic_eqs: Vec::new(),
             delay_samples: 0,
-            delay_buffer: vec![0.0; 48000 * 2], // up to 2 seconds delay
+            delay_buffer: Vec::new(),
             delay_write_pos: 0,
         }
     }
 
     pub fn set_preamp(&mut self, gain_db: f64) {
         self.preamp_gain_db = gain_db;
+        self.preamp_linear = 10.0f64.powf(gain_db / 20.0);
     }
 
     pub fn add_filter(&mut self, filter: BiquadFilter) {
@@ -52,14 +55,21 @@ impl ChannelProcessingChain {
 
     pub fn set_delay_ms(&mut self, delay_ms: f64, sample_rate: f64) {
         let samples = ((delay_ms / 1000.0) * sample_rate).round() as usize;
+        if samples == 0 {
+            self.delay_samples = 0;
+            return;
+        }
+        let max_buf = (sample_rate as usize * 2).max(96000);
+        if self.delay_buffer.len() < max_buf {
+            self.delay_buffer.resize(max_buf, 0.0);
+        }
         self.delay_samples = samples.min(self.delay_buffer.len() - 1);
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn process_sample(&mut self, input: f64) -> f64 {
-        // 1. Preamp
-        let preamp_linear = 10.0f64.powf(self.preamp_gain_db / 20.0);
-        let mut sample = input * preamp_linear;
+        // 1. Preamp (cached linear gain)
+        let mut sample = input * self.preamp_linear;
 
         // 2. Biquad filter cascade
         for filter in &mut self.filters {
@@ -102,6 +112,7 @@ pub struct AudioPipeline {
     pub left_chain: ChannelProcessingChain,
     pub right_chain: ChannelProcessingChain,
     pub matrix: Option<ChannelMatrix>,
+    stereo_matrix: Option<StereoMatrixCoeffs>,
 }
 
 impl AudioPipeline {
@@ -111,6 +122,7 @@ impl AudioPipeline {
             left_chain: ChannelProcessingChain::new(ChannelId::Left),
             right_chain: ChannelProcessingChain::new(ChannelId::Right),
             matrix: None,
+            stereo_matrix: None,
         }
     }
 
@@ -167,7 +179,9 @@ impl AudioPipeline {
                     for (t, e) in assignments {
                         expr_str.push_str(&format!("{}={} ", t, e));
                     }
-                    pipeline.matrix = Some(ChannelMatrix::parse(&expr_str));
+                    let mat = ChannelMatrix::parse(&expr_str);
+                    pipeline.stereo_matrix = Some(mat.compile_stereo());
+                    pipeline.matrix = Some(mat);
                 }
                 _ => {}
             }
@@ -176,25 +190,19 @@ impl AudioPipeline {
         pipeline
     }
 
-    /// Process a stereo interleaved buffer in-place
+    /// Process a stereo interleaved buffer in-place (zero allocations)
     pub fn process_interleaved_stereo(&mut self, buffer: &mut [f64]) {
-        for chunk in buffer.chunks_exact_mut(2) {
-            let left_in = chunk[0];
-            let right_in = chunk[1];
-
-            let left_out = self.left_chain.process_sample(left_in);
-            let right_out = self.right_chain.process_sample(right_in);
-
-            if let Some(matrix) = &self.matrix {
-                let mut map = std::collections::HashMap::new();
-                map.insert("L".to_string(), left_out);
-                map.insert("R".to_string(), right_out);
-                let processed_map = matrix.process_channels(&map);
-                chunk[0] = processed_map.get("L").copied().unwrap_or(left_out);
-                chunk[1] = processed_map.get("R").copied().unwrap_or(right_out);
-            } else {
-                chunk[0] = left_out;
-                chunk[1] = right_out;
+        if let Some(m) = self.stereo_matrix {
+            for chunk in buffer.chunks_exact_mut(2) {
+                let left_out = self.left_chain.process_sample(chunk[0]);
+                let right_out = self.right_chain.process_sample(chunk[1]);
+                chunk[0] = m.l_from_l * left_out + m.l_from_r * right_out;
+                chunk[1] = m.r_from_l * left_out + m.r_from_r * right_out;
+            }
+        } else {
+            for chunk in buffer.chunks_exact_mut(2) {
+                chunk[0] = self.left_chain.process_sample(chunk[0]);
+                chunk[1] = self.right_chain.process_sample(chunk[1]);
             }
         }
     }

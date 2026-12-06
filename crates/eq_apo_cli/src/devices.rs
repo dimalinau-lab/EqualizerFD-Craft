@@ -402,9 +402,9 @@ pub fn enumerate_endpoints(endpoint_type: &str) -> Vec<AudioEndpointInfo> {
 
 pub fn ensure_vst_permissions() {
     let mut targets = vec![
-        std::path::PathBuf::from(r"D:\testik\vst_plugins"),
-        std::path::PathBuf::from(r"D:\testik\models"),
         std::path::PathBuf::from(r"C:\Program Files\EqualizerAPO\models"),
+        std::path::PathBuf::from("vst_plugins"),
+        std::path::PathBuf::from("models"),
     ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {

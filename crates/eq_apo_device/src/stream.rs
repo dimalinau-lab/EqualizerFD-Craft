@@ -25,6 +25,7 @@ struct SharedCleanTapState {
 }
 
 static SHARED_TAP_HUB: OnceLock<(Mutex<SharedCleanTapState>, Condvar)> = OnceLock::new();
+static PRIMARY_TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn get_shared_tap() -> &'static (Mutex<SharedCleanTapState>, Condvar) {
     SHARED_TAP_HUB.get_or_init(|| {
@@ -91,6 +92,20 @@ impl StreamController {
     }
 
     pub fn start(&mut self, capture_id_or_keyword: String, render_id_or_keyword: String) -> Result<()> {
+        self.start_internal(capture_id_or_keyword, render_id_or_keyword, true)
+    }
+
+    /// Starts the pipeline in the background without failing immediately if hardware is still enumerating.
+    pub fn start_deferred(&mut self, capture_id_or_keyword: String, render_id_or_keyword: String) -> Result<()> {
+        self.start_internal(capture_id_or_keyword, render_id_or_keyword, false)
+    }
+
+    fn start_internal(
+        &mut self,
+        capture_id_or_keyword: String,
+        render_id_or_keyword: String,
+        verify_initial: bool,
+    ) -> Result<()> {
         if self.is_active() {
             self.stop();
         }
@@ -100,6 +115,13 @@ impl StreamController {
         let volume = self.volume.clone();
         let is_primary = self.is_primary_publisher
             || render_id_or_keyword.to_lowercase().contains("cable");
+
+        let (ready_tx, ready_rx) = if verify_initial {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<(), String>>(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
         let handle = thread::Builder::new()
             .name(if is_primary {
@@ -114,11 +136,25 @@ impl StreamController {
                     is_running,
                     volume,
                     is_primary,
+                    ready_tx,
                 );
             })
             .map_err(|e| Error::new(E_FAIL, format!("Failed to spawn audio thread: {}", e)))?;
 
         self.handle = Some(handle);
+
+        if let Some(rx) = ready_rx {
+            match rx.recv_timeout(Duration::from_millis(3500)) {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    self.stop();
+                    return Err(Error::new(E_FAIL, msg));
+                }
+                Err(_) => {
+                    // Timed out (e.g. slow AI model preload): keep running asynchronously
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -259,23 +295,6 @@ fn find_device(
         }
 
         if flow == eCapture {
-            if let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) {
-                if let Ok(count) = collection.GetCount() {
-                    for i in 0..count {
-                        if let Ok(device) = collection.Item(i) {
-                            if let Ok(id_pwstr) = device.GetId() {
-                                let id_str = id_pwstr.to_string().unwrap_or_default();
-                                CoTaskMemFree(Some(id_pwstr.as_ptr() as _));
-                                let friendly_name = get_device_name_from_registry(flow, &id_str);
-                                if friendly_name.to_lowercase().contains("fifine") || id_str.to_lowercase().contains("7da7fc22") {
-                                    println!("[WASAPI Stream] Capture fallback to physical mic: '{}' ({})", friendly_name, id_str);
-                                    return Ok(device);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             let kw_lower = keyword.trim().to_lowercase();
             if kw_lower.is_empty() || kw_lower == "default" {
                 println!("[WASAPI Stream] Using default capture endpoint");
@@ -323,6 +342,7 @@ fn run_streaming_pipeline(
     running: Arc<AtomicBool>,
     volume: Arc<AtomicU32>,
     is_primary: bool,
+    mut ready_tx: Option<std::sync::mpsc::SyncSender<std::result::Result<(), String>>>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -335,7 +355,11 @@ fn run_streaming_pipeline(
 
         while running.load(Ordering::Relaxed) {
             let session_start = std::time::Instant::now();
-            if let Err(e) = run_pipeline_session(&capture_kw, &render_kw, &running, &volume, is_primary) {
+            if let Err(e) = run_pipeline_session(&capture_kw, &render_kw, &running, &volume, is_primary, &mut ready_tx) {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(e.message().to_string()));
+                    break;
+                }
                 if !running.load(Ordering::Relaxed) {
                     break;
                 }
@@ -402,12 +426,19 @@ unsafe fn write_render_from_queue(
         let take2 = total_write_samples - take1;
         if ren_bits == 32 {
             let out_slice = std::slice::from_raw_parts_mut(render_buf_ptr as *mut f32, total_write_samples);
-            for (dst, &src) in out_slice[..take1].iter_mut().zip(&s1[..take1]) {
-                *dst = src * vol;
-            }
-            if take2 > 0 {
-                for (dst, &src) in out_slice[take1..].iter_mut().zip(&s2[..take2]) {
+            if (vol - 1.0).abs() < 1e-6 {
+                out_slice[..take1].copy_from_slice(&s1[..take1]);
+                if take2 > 0 {
+                    out_slice[take1..].copy_from_slice(&s2[..take2]);
+                }
+            } else {
+                for (dst, &src) in out_slice[..take1].iter_mut().zip(&s1[..take1]) {
                     *dst = src * vol;
+                }
+                if take2 > 0 {
+                    for (dst, &src) in out_slice[take1..].iter_mut().zip(&s2[..take2]) {
+                        *dst = src * vol;
+                    }
                 }
             }
         } else if ren_bits == 16 {
@@ -443,6 +474,7 @@ unsafe fn run_tap_subscriber_session(
     running: &Arc<AtomicBool>,
     volume: &Arc<AtomicU32>,
     tap_epoch: u64,
+    ready_tx: &mut Option<std::sync::mpsc::SyncSender<std::result::Result<(), String>>>,
 ) -> Result<()> {
     let ren_client: IAudioClient = ren_device.Activate(CLSCTX_ALL, None)?;
     let ren_format_ptr = ren_client.GetMixFormat()?;
@@ -486,6 +518,9 @@ unsafe fn run_tap_subscriber_session(
     }
 
     let _ = ren_client.Start();
+    if let Some(tx) = ready_tx.take() {
+        let _ = tx.send(Ok(()));
+    }
     println!(
         "[WASAPI Monitor] Attached to shared AI-cleaned stream ({}Hz, {}ch) -> zero duplicate AI CPU!",
         ren_rate, ren_channels
@@ -621,32 +656,59 @@ impl StreamResampler {
         let est_out_frames = (((in_frames as f64) - self.phase).max(0.0) / ratio).ceil() as usize + 1;
         output.reserve(est_out_frames * 2);
 
-        let get_sample = |idx: isize, ch: usize| -> f32 {
-            if idx < 0 {
-                self.last_frame[ch]
-            } else if (idx as usize) < in_frames {
-                input[(idx as usize) * in_channels + (ch % in_channels)]
-            } else {
-                input[(in_frames - 1) * in_channels + (ch % in_channels)]
+        if in_channels == 2 {
+            let last_idx = (in_frames - 1) * 2;
+            while self.phase < (in_frames as f64) {
+                let idx = self.phase.floor() as isize;
+                let frac = (self.phase - idx as f64) as f32;
+
+                let (s0_l, s0_r) = if idx < 0 {
+                    (self.last_frame[0], self.last_frame[1])
+                } else {
+                    let base = (idx as usize) * 2;
+                    (input[base], input[base + 1])
+                };
+                let (s1_l, s1_r) = if idx + 1 < 0 {
+                    (self.last_frame[0], self.last_frame[1])
+                } else if ((idx + 1) as usize) < in_frames {
+                    let base = ((idx + 1) as usize) * 2;
+                    (input[base], input[base + 1])
+                } else {
+                    (input[last_idx], input[last_idx + 1])
+                };
+
+                output.push(s0_l + frac * (s1_l - s0_l));
+                output.push(s0_r + frac * (s1_r - s0_r));
+                self.phase += ratio;
             }
-        };
+        } else {
+            let get_sample = |idx: isize, ch: usize| -> f32 {
+                if idx < 0 {
+                    self.last_frame[ch]
+                } else if (idx as usize) < in_frames {
+                    input[(idx as usize) * in_channels + (ch % in_channels)]
+                } else {
+                    input[(in_frames - 1) * in_channels + (ch % in_channels)]
+                }
+            };
 
-        while self.phase < (in_frames as f64) {
-            let idx = self.phase.floor() as isize;
-            let frac = (self.phase - idx as f64) as f32;
+            while self.phase < (in_frames as f64) {
+                let idx = self.phase.floor() as isize;
+                let frac = (self.phase - idx as f64) as f32;
 
-            let s0_l = get_sample(idx, 0);
-            let s1_l = get_sample(idx + 1, 0);
-            let out_l = s0_l + frac * (s1_l - s0_l);
+                let s0_l = get_sample(idx, 0);
+                let s1_l = get_sample(idx + 1, 0);
+                let out_l = s0_l + frac * (s1_l - s0_l);
 
-            let s0_r = get_sample(idx, 1 % in_channels);
-            let s1_r = get_sample(idx + 1, 1 % in_channels);
-            let out_r = s0_r + frac * (s1_r - s0_r);
+                let s0_r = get_sample(idx, 1 % in_channels);
+                let s1_r = get_sample(idx + 1, 1 % in_channels);
+                let out_r = s0_r + frac * (s1_r - s0_r);
 
-            output.push(out_l);
-            output.push(out_r);
+                output.push(out_l);
+                output.push(out_r);
 
-            self.phase += ratio;
+                self.phase += ratio;
+            }
         }
 
         self.phase -= in_frames as f64;
@@ -664,6 +726,7 @@ fn run_pipeline_session(
     running: &Arc<AtomicBool>,
     volume: &Arc<AtomicU32>,
     is_primary: bool,
+    ready_tx: &mut Option<std::sync::mpsc::SyncSender<std::result::Result<(), String>>>,
 ) -> Result<()> {
     unsafe {
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -696,7 +759,7 @@ fn run_pipeline_session(
                 }
             }
             if let Some(ep) = sub_epoch {
-                return run_tap_subscriber_session(&cap_id, ren_device, running, volume, ep);
+                return run_tap_subscriber_session(&cap_id, ren_device, running, volume, ep, ready_tx);
             }
         }
 
@@ -738,6 +801,7 @@ fn run_pipeline_session(
                 tap.total_frames_written = 0;
                 tap.samples.clear();
                 published_epoch = tap.epoch;
+                PRIMARY_TAP_ACTIVE.store(true, Ordering::Release);
                 cvar.notify_all();
             }
         }
@@ -795,6 +859,7 @@ fn run_pipeline_session(
                 if let Ok(mut tap) = lock.lock() {
                     if tap.epoch == published_epoch {
                         tap.active = false;
+                        PRIMARY_TAP_ACTIVE.store(false, Ordering::Release);
                         cvar.notify_all();
                     }
                 }
@@ -872,7 +937,18 @@ fn run_pipeline_session(
         );
 
         // Load config from disk initially
-        for path in &[r"d:\testik\config.txt", r"C:\Program Files\EqualizerAPO\config\config.txt"] {
+        let mut cfg_candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                cfg_candidates.push(dir.join("config.txt"));
+            }
+        }
+        cfg_candidates.push(std::path::PathBuf::from("config.txt"));
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            cfg_candidates.push(std::path::PathBuf::from(local).join("EqualizerFDCraft").join("config.txt"));
+        }
+        cfg_candidates.push(std::path::PathBuf::from(r"C:\Program Files\EqualizerAPO\config\config.txt"));
+        for path in &cfg_candidates {
             if let Ok(cfg_text) = std::fs::read_to_string(path) {
                 dsp.sync_from_config_text(&cfg_text);
                 break;
@@ -895,6 +971,9 @@ fn run_pipeline_session(
 
         let _ = cap_client.Start();
         let _ = ren_client.Start();
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(Ok(()));
+        }
 
         let mut resampler = StreamResampler::new();
         let mut float_buffer: Vec<f32> = Vec::with_capacity(4096);
@@ -1015,7 +1094,8 @@ fn run_pipeline_session(
                         float_buffer.clear();
                     }
 
-                    // Convert to target stereo layout without per-sample growth checks
+                    // Convert to target stereo layout and resample with zero redundant copies on passthrough
+                    let needs_resample = (cap_rate as f64 - ren_rate as f64).abs() >= 1.0;
                     if cap_channels == 1 {
                         raw_stereo_buffer.resize(float_buffer.len() * 2, 0.0);
                         for (lr, &s) in raw_stereo_buffer.chunks_exact_mut(2).zip(float_buffer.iter()) {
@@ -1023,8 +1103,7 @@ fn run_pipeline_session(
                             lr[1] = s;
                         }
                     } else if cap_channels == 2 {
-                        raw_stereo_buffer.clear();
-                        raw_stereo_buffer.extend_from_slice(&float_buffer);
+                        std::mem::swap(&mut raw_stereo_buffer, &mut float_buffer);
                     } else {
                         let frames = float_buffer.len() / cap_channels.max(1);
                         raw_stereo_buffer.resize(frames * 2, 0.0);
@@ -1037,15 +1116,22 @@ fn run_pipeline_session(
                         }
                     }
 
-                    // Resample to output rate (e.g. 16k -> 48k) to prevent buffer starvation and hiss
-                    dsp_stereo_buffer.clear();
-                    resampler.process(
-                        &raw_stereo_buffer,
-                        2,
-                        cap_rate as f64,
-                        ren_rate as f64,
-                        &mut dsp_stereo_buffer,
-                    );
+                    if !needs_resample {
+                        std::mem::swap(&mut dsp_stereo_buffer, &mut raw_stereo_buffer);
+                        if dsp_stereo_buffer.len() >= 2 {
+                            resampler.last_frame[0] = dsp_stereo_buffer[dsp_stereo_buffer.len() - 2];
+                            resampler.last_frame[1] = dsp_stereo_buffer[dsp_stereo_buffer.len() - 1];
+                        }
+                    } else {
+                        dsp_stereo_buffer.clear();
+                        resampler.process(
+                            &raw_stereo_buffer,
+                            2,
+                            cap_rate as f64,
+                            ren_rate as f64,
+                            &mut dsp_stereo_buffer,
+                        );
+                    }
 
                     // DC blocker filter to eliminate mic hardware DC bias and buzzing
                     for frame in dsp_stereo_buffer.chunks_exact_mut(2) {
@@ -1086,7 +1172,7 @@ fn run_pipeline_session(
                     }
 
                     // Telemetry only owned by primary publisher (or standalone monitor when primary is off)
-                    let allow_shm = is_primary || !get_shared_tap().0.lock().map(|t| t.active).unwrap_or(false);
+                    let allow_shm = is_primary || !PRIMARY_TAP_ACTIVE.load(Ordering::Acquire);
                     if allow_shm {
                         if let Some(ref shm) = shm_handle {
                             if !shm.ptr.is_null() {
@@ -1157,9 +1243,7 @@ fn run_pipeline_session(
             let current_frames = jitter_buffer.len() / ren_channels;
             if !speech_active && current_frames > 1440 {
                 let excess_frames = (current_frames - 720).min(480);
-                for _ in 0..(excess_frames * ren_channels) {
-                    jitter_buffer.pop_front();
-                }
+                jitter_buffer.drain(..(excess_frames * ren_channels));
             } else if current_frames > 12000 {
                 let drain = (current_frames - 9600) * ren_channels;
                 jitter_buffer.drain(..drain);
@@ -1171,6 +1255,7 @@ fn run_pipeline_session(
             if let Ok(mut tap) = lock.lock() {
                 if tap.epoch == published_epoch {
                     tap.active = false;
+                    PRIMARY_TAP_ACTIVE.store(false, Ordering::Release);
                     cvar.notify_all();
                 }
             }
@@ -1185,5 +1270,39 @@ fn run_pipeline_session(
         CoTaskMemFree(Some(ren_format_ptr as _));
 
         error_result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stream_controller_initial_state_and_volume_clamp() {
+        let ctrl = StreamController::new();
+        assert!(!ctrl.is_active());
+        assert!((ctrl.get_volume() - 1.0).abs() < 1e-6);
+
+        ctrl.set_volume(5.0);
+        assert!((ctrl.get_volume() - 2.0).abs() < 1e-6);
+
+        ctrl.set_volume(-1.0);
+        assert!((ctrl.get_volume() - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_stream_resampler_passthrough_and_upsample() {
+        let mut r = StreamResampler::new();
+        let input = vec![0.25f32, -0.25, 0.5, -0.5];
+        let mut out = Vec::new();
+        r.process(&input, 2, 48000.0, 48000.0, &mut out);
+        assert_eq!(out, input);
+
+        // 16 kHz -> 48 kHz (3x frame count)
+        let mut r_up = StreamResampler::new();
+        let in_16k = vec![0.0f32, 0.0, 0.3, 0.3, 0.6, 0.6, 0.9, 0.9]; // 4 stereo frames
+        let mut out_48k = Vec::new();
+        r_up.process(&in_16k, 2, 16000.0, 48000.0, &mut out_48k);
+        assert!(out_48k.len() >= 10 && out_48k.len() % 2 == 0);
     }
 }

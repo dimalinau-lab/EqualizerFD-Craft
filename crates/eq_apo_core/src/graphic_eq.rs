@@ -13,14 +13,18 @@ pub struct GraphicEqPoint {
 pub struct GraphicEQ {
     pub points: Vec<GraphicEqPoint>,
     pub is_enabled: bool,
+    #[serde(skip)]
+    log10_freqs: Vec<f64>,
 }
 
 impl GraphicEQ {
     pub fn new(mut points: Vec<GraphicEqPoint>) -> Self {
         points.sort_by(|a, b| a.freq_hz.partial_cmp(&b.freq_hz).unwrap());
+        let log10_freqs = points.iter().map(|p| p.freq_hz.log10()).collect();
         Self {
             points,
             is_enabled: true,
+            log10_freqs,
         }
     }
 
@@ -46,20 +50,18 @@ impl GraphicEQ {
         // Work in log10 frequency space for smooth acoustic octave scaling
         let log_f = freq_hz.log10();
 
-        // Find surrounding interval [i, i+1]
-        let mut idx = 0;
-        for i in 0..last_idx {
-            if freq_hz >= self.points[i].freq_hz && freq_hz <= self.points[i + 1].freq_hz {
-                idx = i;
-                break;
-            }
-        }
+        // Binary search surrounding interval [idx, idx+1]
+        let pos = self.points.partition_point(|p| p.freq_hz <= freq_hz);
+        let idx = pos.saturating_sub(1).min(last_idx - 1);
 
         let p0 = &self.points[idx];
         let p1 = &self.points[idx + 1];
 
-        let x0 = p0.freq_hz.log10();
-        let x1 = p1.freq_hz.log10();
+        let (x0, x1) = if self.log10_freqs.len() == self.points.len() {
+            (self.log10_freqs[idx], self.log10_freqs[idx + 1])
+        } else {
+            (p0.freq_hz.log10(), p1.freq_hz.log10())
+        };
         let y0 = p0.gain_db;
         let y1 = p1.gain_db;
 

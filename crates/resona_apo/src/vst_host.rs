@@ -320,42 +320,53 @@ impl VstPluginInstance {
         let needed_inputs = self.num_inputs;
         let needed_outputs = self.num_outputs;
 
-        // Ensure temp buffers are sized
+        // Ensure temp buffers are sized and update pointers only if resized
+        let mut ptrs_dirty = false;
         for buf in &mut self.temp_in {
             if buf.len() < num_frames {
                 buf.resize(num_frames, 0.0);
+                ptrs_dirty = true;
             }
         }
         for buf in &mut self.temp_out {
             if buf.len() < num_frames {
                 buf.resize(num_frames, 0.0);
+                ptrs_dirty = true;
             }
         }
 
-        // 1. Deinterleave input channels
-        for c in 0..needed_inputs {
-            let dst_slice = &mut self.temp_in[c][..num_frames];
-            if c < channels {
-                for f in 0..num_frames {
-                    dst_slice[f] = buffer[f * channels + c];
+        // 1. Deinterleave input channels (fast path for stereo & mono)
+        if channels == 2 && needed_inputs == 2 {
+            let (in0_all, in1_all) = self.temp_in.split_at_mut(1);
+            let dst0 = &mut in0_all[0][..num_frames];
+            let dst1 = &mut in1_all[0][..num_frames];
+            for ((l_out, r_out), lr) in dst0.iter_mut().zip(dst1.iter_mut()).zip(buffer[..num_frames * 2].chunks_exact(2)) {
+                *l_out = lr[0];
+                *r_out = lr[1];
+            }
+        } else {
+            for c in 0..needed_inputs {
+                let dst_slice = &mut self.temp_in[c][..num_frames];
+                if c < channels {
+                    for (dst, frame) in dst_slice.iter_mut().zip(buffer[..num_frames * channels].chunks_exact(channels)) {
+                        *dst = frame[c];
+                    }
+                } else if channels == 1 && c == 1 {
+                    dst_slice.copy_from_slice(&buffer[..num_frames]);
+                } else {
+                    dst_slice.fill(0.0);
                 }
-            } else if channels == 1 && c == 1 {
-                // Duplicate mono mic into right channel for stereo VST
-                for f in 0..num_frames {
-                    dst_slice[f] = buffer[f];
-                }
-            } else {
-                // Clear extra auxiliary/sidechain channels
-                dst_slice.fill(0.0);
             }
         }
 
         // 2. Prepare pointers
-        for c in 0..needed_inputs {
-            self.in_ptrs[c] = self.temp_in[c].as_ptr();
-        }
-        for c in 0..needed_outputs {
-            self.out_ptrs[c] = self.temp_out[c].as_mut_ptr();
+        if ptrs_dirty || self.in_ptrs[0].is_null() {
+            for c in 0..needed_inputs {
+                self.in_ptrs[c] = self.temp_in[c].as_ptr();
+            }
+            for c in 0..needed_outputs {
+                self.out_ptrs[c] = self.temp_out[c].as_mut_ptr();
+            }
         }
 
         // 3. Execute VST processReplacing
@@ -370,15 +381,24 @@ impl VstPluginInstance {
         }
 
         // 4. Re-interleave output channels back into buffer with NaN/inf sanitization
-        for f in 0..num_frames {
-            for c in 0..channels {
-                let out_c = if c < needed_outputs { c } else { 0 };
-                let val = self.temp_out[out_c][f];
-                buffer[f * channels + c] = if val.is_finite() {
-                    val.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
+        if channels == 2 && needed_outputs >= 2 {
+            let src0 = &self.temp_out[0][..num_frames];
+            let src1 = &self.temp_out[1][..num_frames];
+            for (lr, (&v0, &v1)) in buffer[..num_frames * 2].chunks_exact_mut(2).zip(src0.iter().zip(src1.iter())) {
+                lr[0] = if v0.is_finite() { v0.clamp(-1.0, 1.0) } else { 0.0 };
+                lr[1] = if v1.is_finite() { v1.clamp(-1.0, 1.0) } else { 0.0 };
+            }
+        } else {
+            for (f, frame) in buffer[..num_frames * channels].chunks_exact_mut(channels).enumerate() {
+                for c in 0..channels {
+                    let out_c = if c < needed_outputs { c } else { 0 };
+                    let val = self.temp_out[out_c][f];
+                    frame[c] = if val.is_finite() {
+                        val.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
             }
         }
     }

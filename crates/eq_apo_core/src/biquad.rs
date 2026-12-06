@@ -140,8 +140,8 @@ impl BiquadCoefficients {
         let w = 2.0 * PI * freq_hz / sample_rate;
         let cos_w = w.cos();
         let sin_w = w.sin();
-        let cos_2w = (2.0 * w).cos();
-        let sin_2w = (2.0 * w).sin();
+        let cos_2w = 2.0 * cos_w * cos_w - 1.0;
+        let sin_2w = 2.0 * sin_w * cos_w;
 
         // Numerator: B(e^(jw)) = b0 + b1*e^(-jw) + b2*e^(-j2w)
         let num_re = self.b0 + self.b1 * cos_w + self.b2 * cos_2w;
@@ -154,8 +154,8 @@ impl BiquadCoefficients {
         let num_mag_sq = num_re * num_re + num_im * num_im;
         let den_mag_sq = den_re * den_re + den_im * den_im;
 
-        let mag_linear = (num_mag_sq / den_mag_sq.max(1e-15)).sqrt();
-        let mag_db = 20.0 * mag_linear.max(1e-7).log10();
+        let mag_sq = (num_mag_sq / den_mag_sq.max(1e-15)).max(1e-14);
+        let mag_db = 10.0 * mag_sq.log10();
 
         let num_phase = num_im.atan2(num_re);
         let den_phase = den_im.atan2(den_re);

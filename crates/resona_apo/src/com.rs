@@ -1,5 +1,6 @@
 //! Windows Core Audio APO COM Implementation
 //! Supports IAudioProcessingObject, IAudioProcessingObjectRT, IAudioProcessingObjectConfiguration, IAudioSystemEffects2
+#![allow(non_snake_case)]
 
 use crate::dsp::ResonaDspEngine;
 use crate::logger;
@@ -123,17 +124,35 @@ pub struct ResonaApoCom {
     pub is_locked: AtomicBool,
 }
 
+fn load_apo_config_text() -> Option<String> {
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("config.txt"));
+        }
+    }
+    paths.push(std::path::PathBuf::from("config.txt"));
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        paths.push(std::path::PathBuf::from(local).join("EqualizerFDCraft").join("config.txt"));
+    }
+    paths.push(std::path::PathBuf::from(r"C:\Program Files\EqualizerFD-Craft\config.txt"));
+    paths.push(std::path::PathBuf::from(r"C:\Program Files\EqualizerAPO\config\config.txt"));
+    for p in paths {
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            return Some(text);
+        }
+    }
+    None
+}
+
 impl ResonaApoCom {
     pub fn new(clsid: GUID) -> *mut Self {
         DLL_REF_COUNT.fetch_add(1, Ordering::SeqCst);
         let sm = SharedMemoryHandle::open_existing().ok();
 
         let mut dsp = ResonaDspEngine::new(48000.0, 2);
-        for path in &[r"d:\testik\config.txt", r"C:\Program Files\EqualizerAPO\config\config.txt"] {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                dsp.sync_from_config_text(&text);
-                break;
-            }
+        if let Some(text) = load_apo_config_text() {
+            dsp.sync_from_config_text(&text);
         }
 
         let obj = Box::new(Self {
@@ -397,17 +416,14 @@ unsafe extern "system" fn rt_apo_process(
         }
     }
 
-    // 2. Fallback: check config.txt every ~100 buffers if not synced from shared memory
+    // 2. Fallback: check config.txt every ~500 buffers if not synced from shared memory
     if !synced_from_shm {
         let cnt = PROCESS_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if cnt % 100 == 0 {
+        if cnt % 500 == 0 {
             if let Ok(mut dsp_guard) = apo.dsp_engine.try_lock() {
                 if let Some(ref mut dsp) = *dsp_guard {
-                    for path in &[r"d:\testik\config.txt", r"C:\Program Files\EqualizerAPO\config\config.txt"] {
-                        if let Ok(text) = std::fs::read_to_string(path) {
-                            dsp.sync_from_config_text(&text);
-                            break;
-                        }
+                    if let Some(text) = load_apo_config_text() {
+                        dsp.sync_from_config_text(&text);
                     }
                 }
             }
@@ -512,11 +528,8 @@ unsafe extern "system" fn config_lock_for_process(
 
     if let Ok(mut dsp_guard) = apo.dsp_engine.lock() {
         let mut dsp = ResonaDspEngine::new(sample_rate, channels);
-        for path in &[r"d:\testik\config.txt", r"C:\Program Files\EqualizerAPO\config\config.txt"] {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                dsp.sync_from_config_text(&text);
-                break;
-            }
+        if let Some(text) = load_apo_config_text() {
+            dsp.sync_from_config_text(&text);
         }
         *dsp_guard = Some(dsp);
     }

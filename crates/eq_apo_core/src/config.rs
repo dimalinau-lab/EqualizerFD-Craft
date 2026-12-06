@@ -115,11 +115,17 @@ impl ConfigFile {
                 let parts: Vec<&str> = trimmed.splitn(2, ':').collect();
                 if parts.len() > 1 {
                     let sub_path = parts[1].trim().trim_matches('"');
-                    let candidate_paths = [
+                    let mut candidate_paths = vec![
                         std::path::PathBuf::from(sub_path),
-                        std::path::Path::new(r"C:\Program Files\EqualizerAPO\config").join(sub_path),
-                        std::path::Path::new(r"d:\testik").join(sub_path),
                     ];
+                    if let Ok(exe) = std::env::current_exe() {
+                        if let Some(dir) = exe.parent() {
+                            candidate_paths.push(dir.join(sub_path));
+                        }
+                    }
+                    candidate_paths.push(std::path::Path::new(r"C:\Program Files\EqualizerAPO\config").join(sub_path));
+                    #[cfg(test)]
+                    candidate_paths.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(sub_path));
                     let mut found_content = None;
                     for p in &candidate_paths {
                         if let Ok(c) = std::fs::read_to_string(p) {

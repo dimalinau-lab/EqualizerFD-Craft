@@ -38,7 +38,7 @@
       if (this.dictionaries[lang]) return this.dictionaries[lang];
 
       try {
-        const res = await fetch(`/locales/${lang}.json?v=1.3.2`);
+        const res = await fetch(`/locales/${lang}.json?v=1.3.4`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         this.dictionaries[lang] = data;
@@ -130,6 +130,11 @@
       if (!SUPPORTED_LANGS.includes(lang)) return;
       this.lang = lang;
       try { localStorage.setItem(STORAGE_KEY, lang); } catch (_) {}
+      fetch('/api/language', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language: lang })
+      }).catch(() => {});
       if (!this.dictionaries[lang]) {
         await this.load(lang);
       }
@@ -141,6 +146,11 @@
 
     async init() {
       if (this.readyPromise) return this.readyPromise;
+      fetch('/api/language', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language: this.lang })
+      }).catch(() => {});
       const loadPromise = this.load(this.lang);
       const domReady = document.readyState === 'loading'
         ? new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true }))

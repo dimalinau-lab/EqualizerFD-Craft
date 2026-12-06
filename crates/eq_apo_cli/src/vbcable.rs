@@ -35,9 +35,6 @@ pub fn get_installer_path() -> Option<PathBuf> {
         candidates.push(cwd.join("vbcable").join("VBCABLE_Setup_x64.exe"));
     }
 
-    // Fixed path in repo if running during dev
-    candidates.push(PathBuf::from(r"D:\testik\tools\vbcable\VBCABLE_Setup_x64.exe"));
-
     for c in candidates {
         if c.exists() {
             return Some(c);
@@ -116,8 +113,8 @@ pub fn launch_vbcable_control_panel() -> Result<String, String> {
     }
     if let Ok(cwd) = env::current_dir() {
         candidates.push(cwd.join("tools").join("vbcable").join("VBCABLE_ControlPanel.exe"));
+        candidates.push(cwd.join("vbcable").join("VBCABLE_ControlPanel.exe"));
     }
-    candidates.push(PathBuf::from(r"D:\testik\tools\vbcable\VBCABLE_ControlPanel.exe"));
 
     for c in candidates {
         if c.exists() {

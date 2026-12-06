@@ -17,6 +17,8 @@ pub struct ReleaseAsset {
     pub browser_download_url: String,
     pub url: Option<String>,
     pub size: u64,
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -75,6 +77,61 @@ static UPDATE_PROGRESS: std::sync::Mutex<UpdateProgress> = std::sync::Mutex::new
     error_message: None,
 });
 
+fn tr(ru: &str, en: &str) -> String {
+    if crate::server::current_language() == "en" {
+        en.to_string()
+    } else {
+        ru.to_string()
+    }
+}
+
+static ASSET_SHA256_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+fn extract_sha256_hex(digest_opt: Option<&str>) -> Option<String> {
+    let raw = digest_opt?.trim();
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw).trim();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn cache_asset_sha256(url: &str, digest_opt: Option<&str>) {
+    if let Some(hex) = extract_sha256_hex(digest_opt) {
+        if let Ok(mut guard) = ASSET_SHA256_CACHE.lock() {
+            let map = guard.get_or_insert_with(std::collections::HashMap::new);
+            map.insert(url.to_string(), hex);
+        }
+    }
+}
+
+fn get_cached_sha256(url: &str) -> Option<String> {
+    ASSET_SHA256_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(url).cloned()))
+}
+
+fn compute_file_sha256(path: &std::path::Path) -> Result<String, String> {
+    let escaped = path.to_string_lossy().replace("'", "''");
+    let ps_cmd = format!("(Get-FileHash -LiteralPath '{}' -Algorithm SHA256).Hash.ToLowerInvariant()", escaped);
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("PowerShell hash error: {}", e))?;
+    if !out.status.success() {
+        return Err("Failed to compute SHA-256 checksum".to_string());
+    }
+    let hex = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(hex)
+    } else {
+        Err(format!("Unexpected SHA-256 output: {}", hex))
+    }
+}
+
 pub fn get_update_progress() -> UpdateProgress {
     let lock = UPDATE_PROGRESS.lock().unwrap();
     if lock.status.is_empty() {
@@ -83,7 +140,7 @@ pub fn get_update_progress() -> UpdateProgress {
             total_bytes: 0,
             downloaded_bytes: 0,
             percent: 0.0,
-            message: "Ожидание".to_string(),
+            message: tr("Ожидание", "Idle"),
             error_message: None,
         }
     } else {
@@ -163,11 +220,11 @@ pub fn check_for_updates(token_opt: Option<&str>) -> UpdateCheckResponse {
         Some(r) => r,
         None => {
             let (is_private, message) = if text.contains("Bad credentials") {
-                (true, "Неверный GitHub Personal Access Token.".to_string())
+                (true, tr("Неверный GitHub Personal Access Token.", "Invalid GitHub Personal Access Token."))
             } else if text.contains("\"message\":\"Not Found\"") {
-                (false, "Релизы на GitHub пока не найдены.".to_string())
+                (false, tr("Релизы на GitHub пока не найдены.", "No GitHub releases found yet."))
             } else {
-                (false, "Нет доступных релизов на GitHub.".to_string())
+                (false, tr("Нет доступных релизов на GitHub.", "No releases available on GitHub."))
             };
             return UpdateCheckResponse {
                 current_version: CURRENT_VERSION.to_string(),
@@ -185,6 +242,10 @@ pub fn check_for_updates(token_opt: Option<&str>) -> UpdateCheckResponse {
             };
         }
     };
+
+    for asset in &release.assets {
+        cache_asset_sha256(&asset.browser_download_url, asset.digest.as_deref());
+    }
 
     let clean_tag = release.tag_name.trim_start_matches('v').trim();
     let is_newer = is_newer_version(CURRENT_VERSION, clean_tag);
@@ -214,8 +275,14 @@ pub fn check_for_updates(token_opt: Option<&str>) -> UpdateCheckResponse {
 
     let fast_update = fast_asset.map(|a| UpdateOption {
         mode: "fast".to_string(),
-        title: "Быстрое обновление (без повторного скачивания плагинов)".to_string(),
-        description: "Лёгкий инсталлятор обновления (без VST-плагинов). Обновляет исполняемые файлы Equalizer FD CRAFT, AI-модель DeepFilterNet3 LL, веб-интерфейс и системный трей, сохраняя ваши настройки и установленные плагины.".to_string(),
+        title: tr(
+            "Быстрое обновление (без повторного скачивания плагинов)",
+            "Fast Update (keeps installed VST plugins)",
+        ),
+        description: tr(
+            "Лёгкий инсталлятор обновления (без VST-плагинов). Обновляет исполняемые файлы Equalizer FD CRAFT, AI-модель DeepFilterNet3 LL, веб-интерфейс и системный трей, сохраняя ваши настройки и установленные плагины.",
+            "Lightweight updater (without VST plugins). Updates Equalizer FD CRAFT binaries, DeepFilterNet3 LL AI model, web UI, and system tray while keeping your settings and plugins.",
+        ),
         asset_name: a.name.clone(),
         download_url: a.browser_download_url.clone(),
         size: a.size,
@@ -224,8 +291,14 @@ pub fn check_for_updates(token_opt: Option<&str>) -> UpdateCheckResponse {
 
     let full_install = full_asset.map(|a| UpdateOption {
         mode: "full".to_string(),
-        title: "Полная переустановка (все VST плагины)".to_string(),
-        description: "Официальный полный инсталлятор Inno Setup. Включает все 98 профессиональных студийных VST-плагинов (ReaPlugs, Blue Cat, Kuassa), AI-модель DeepFilterNet3 LL, регистрацию компонентов и чистую переустановку.".to_string(),
+        title: tr(
+            "Полная переустановка (все VST плагины)",
+            "Full Reinstall (includes all VST plugins)",
+        ),
+        description: tr(
+            "Официальный полный инсталлятор Inno Setup. Включает все 98 профессиональных студийных VST-плагинов (ReaPlugs, Blue Cat, Kuassa), AI-модель DeepFilterNet3 LL, регистрацию компонентов и чистую переустановку.",
+            "Official full Inno Setup installer. Includes all 98 studio VST plugins (ReaPlugs, Blue Cat, Kuassa), DeepFilterNet3 LL AI model, and clean component registration.",
+        ),
         asset_name: a.name.clone(),
         download_url: a.browser_download_url.clone(),
         size: a.size,
@@ -250,9 +323,15 @@ pub fn check_for_updates(token_opt: Option<&str>) -> UpdateCheckResponse {
         asset_size,
         repo_private: false,
         message: if is_newer {
-            format!("Доступна новая версия: v{} (текущая: v{})", clean_tag, CURRENT_VERSION)
+            tr(
+                &format!("Доступна новая версия: v{} (текущая: v{})", clean_tag, CURRENT_VERSION),
+                &format!("New version available: v{} (current: v{})", clean_tag, CURRENT_VERSION),
+            )
         } else {
-            format!("У вас установлена последняя версия Equalizer FD CRAFT (v{})", CURRENT_VERSION)
+            tr(
+                &format!("У вас установлена последняя версия Equalizer FD CRAFT (v{})", CURRENT_VERSION),
+                &format!("You are running the latest Equalizer FD CRAFT (v{})", CURRENT_VERSION),
+            )
         },
     }
 }
@@ -280,13 +359,17 @@ pub fn download_and_install_update(
 
     let asset_name = asset_name_opt.unwrap_or("EqualizerFD-Craft-Update-Installer.exe").trim();
     let lower_asset = asset_name.to_lowercase();
-    if lower_asset.contains("installer") || lower_asset.contains("setup") || lower_asset.ends_with(".exe") {
-        is_installer = true;
+    let is_zip = lower_asset.ends_with(".zip") || download_url.to_lowercase().ends_with(".zip");
+    if !is_zip && (lower_asset.contains("installer") || lower_asset.contains("setup") || lower_asset.ends_with(".exe")) {
+        // Standalone non-installer .exe uses atomic swap unless named installer/setup
+        if lower_asset.contains("installer") || lower_asset.contains("setup") {
+            is_installer = true;
+        }
     }
 
-    let target_file = if is_installer {
+    let target_file = if is_installer || is_zip {
         let safe_name = if asset_name.is_empty() {
-            "EqualizerFD-Craft-Update-Installer.exe"
+            if is_zip { "EqualizerFD-Craft-Update.zip" } else { "EqualizerFD-Craft-Update-Installer.exe" }
         } else {
             asset_name
         };
@@ -406,16 +489,70 @@ pub fn download_and_install_update(
 
     if metadata.len() < 100_000 {
         let _ = fs::remove_file(&target_file);
-        let err = format!("Загруженный файл поврежден или слишком мал ({} байт)", metadata.len());
+        let err = tr(
+            &format!("Загруженный файл поврежден или слишком мал ({} байт)", metadata.len()),
+            &format!("Downloaded file is corrupted or too small ({} bytes)", metadata.len()),
+        );
         set_update_progress(UpdateProgress {
             status: "error".to_string(),
             total_bytes: expected_size,
             downloaded_bytes: metadata.len(),
             percent: 0.0,
-            message: "Поврежденный файл".to_string(),
+            message: tr("Поврежденный файл", "Corrupted file"),
             error_message: Some(err.clone()),
         });
         return Err(err);
+    }
+
+    if expected_size > 0 && metadata.len() != expected_size {
+        let _ = fs::remove_file(&target_file);
+        let err = tr(
+            &format!("Размер загруженного файла ({} байт) не совпадает с ожидаемым ({} байт)", metadata.len(), expected_size),
+            &format!("Downloaded file size ({} bytes) does not match expected size ({} bytes)", metadata.len(), expected_size),
+        );
+        set_update_progress(UpdateProgress {
+            status: "error".to_string(),
+            total_bytes: expected_size,
+            downloaded_bytes: metadata.len(),
+            percent: 0.0,
+            message: tr("Ошибка проверки размера", "Size verification failed"),
+            error_message: Some(err.clone()),
+        });
+        return Err(err);
+    }
+
+    if let Some(expected_sha256) = get_cached_sha256(download_url) {
+        match compute_file_sha256(&target_file) {
+            Ok(actual_sha256) if actual_sha256 == expected_sha256 => {}
+            Ok(actual_sha256) => {
+                let _ = fs::remove_file(&target_file);
+                let err = tr(
+                    &format!("Несовпадение SHA-256: ожидалось {}, получено {}", expected_sha256, actual_sha256),
+                    &format!("SHA-256 mismatch: expected {}, got {}", expected_sha256, actual_sha256),
+                );
+                set_update_progress(UpdateProgress {
+                    status: "error".to_string(),
+                    total_bytes: expected_size,
+                    downloaded_bytes: metadata.len(),
+                    percent: 0.0,
+                    message: tr("Ошибка проверки SHA-256", "SHA-256 verification failed"),
+                    error_message: Some(err.clone()),
+                });
+                return Err(err);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&target_file);
+                set_update_progress(UpdateProgress {
+                    status: "error".to_string(),
+                    total_bytes: expected_size,
+                    downloaded_bytes: metadata.len(),
+                    percent: 0.0,
+                    message: tr("Ошибка проверки SHA-256", "SHA-256 verification failed"),
+                    error_message: Some(e.clone()),
+                });
+                return Err(e);
+            }
+        }
     }
 
     if is_installer {
@@ -444,7 +581,65 @@ pub fn download_and_install_update(
         }
 
         std::thread::sleep(std::time::Duration::from_millis(1000));
-        std::process::exit(0);
+        crate::shutdown_application();
+    }
+
+    if is_zip {
+        set_update_progress(UpdateProgress {
+            status: "applying".to_string(),
+            total_bytes: metadata.len(),
+            downloaded_bytes: metadata.len(),
+            percent: 100.0,
+            message: "Распаковка архива обновления...".to_string(),
+            error_message: None,
+        });
+
+        let extract_dir = std::env::temp_dir().join("EqualizerFDCraft_UpdateExtract");
+        let _ = fs::remove_dir_all(&extract_dir);
+        fs::create_dir_all(&extract_dir).map_err(|e| format!("Ошибка создания каталога распаковки: {}", e))?;
+
+        let app_dir = current_exe
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+        let pid = std::process::id();
+        let ps_script = format!(
+            "$ErrorActionPreference='Stop'; \
+             Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force; \
+             try {{ Wait-Process -Id {} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+             Start-Sleep -Milliseconds 400; \
+             Copy-Item -Path '{}\\*' -Destination '{}' -Recurse -Force; \
+             Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue; \
+             Remove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue; \
+             Start-Process -FilePath '{}'",
+            target_file.to_string_lossy().replace("'", "''"),
+            extract_dir.to_string_lossy().replace("'", "''"),
+            pid,
+            extract_dir.to_string_lossy().replace("'", "''"),
+            app_dir.to_string_lossy().replace("'", "''"),
+            target_file.to_string_lossy().replace("'", "''"),
+            extract_dir.to_string_lossy().replace("'", "''"),
+            current_exe.to_string_lossy().replace("'", "''"),
+        );
+
+        Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить установку ZIP-обновления: {}", e))?;
+
+        set_update_progress(UpdateProgress {
+            status: "restarting".to_string(),
+            total_bytes: metadata.len(),
+            downloaded_bytes: metadata.len(),
+            percent: 100.0,
+            message: "Обновление распаковано! Перезапуск студии...".to_string(),
+            error_message: None,
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::shutdown_application();
     }
 
     set_update_progress(UpdateProgress {
@@ -518,7 +713,7 @@ pub fn download_and_install_update(
         })?;
 
     std::thread::sleep(std::time::Duration::from_millis(600));
-    std::process::exit(0);
+    crate::shutdown_application();
 }
 
 fn is_newer_version(current: &str, candidate: &str) -> bool {
@@ -551,7 +746,7 @@ mod tests {
     #[test]
     fn test_current_version_matches_cargo_pkg() {
         assert_eq!(CURRENT_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(CURRENT_VERSION, "1.3.2");
+        assert_eq!(CURRENT_VERSION, "1.3.4");
     }
 
     #[test]
@@ -562,5 +757,26 @@ mod tests {
         assert!(!is_newer_version("1.3.2", "1.3.2"));
         assert!(is_newer_version("1.3.2", "1.3.3"));
         assert!(is_newer_version("1.0.0", "1.3.2"));
+    }
+
+    #[test]
+    fn test_app_settings_backward_compat() {
+        let legacy_json = r#"{"monitor_active":true,"monitor_capture":"fifine","monitor_render":"default","monitor_volume":0.9}"#;
+        let parsed: crate::server::AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.monitor_active);
+        assert_eq!(parsed.monitor_capture, "fifine");
+        assert_eq!(parsed.stream_capture, "");
+        assert_eq!(parsed.stream_render, "");
+    }
+
+    #[test]
+    fn test_extract_sha256_hex() {
+        let valid = "sha256:AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899";
+        assert_eq!(
+            extract_sha256_hex(Some(valid)).as_deref(),
+            Some("aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899")
+        );
+        assert_eq!(extract_sha256_hex(Some("sha256:short")), None);
+        assert_eq!(extract_sha256_hex(None), None);
     }
 }

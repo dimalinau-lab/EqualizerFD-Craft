@@ -21,7 +21,43 @@ pub struct ChannelMatrix {
     pub rules: Vec<ChannelRule>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct StereoMatrixCoeffs {
+    pub l_from_l: f64,
+    pub l_from_r: f64,
+    pub r_from_l: f64,
+    pub r_from_r: f64,
+}
+
 impl ChannelMatrix {
+    pub fn compile_stereo(&self) -> StereoMatrixCoeffs {
+        let mut coeffs = StereoMatrixCoeffs {
+            l_from_l: 1.0,
+            l_from_r: 0.0,
+            r_from_l: 0.0,
+            r_from_r: 1.0,
+        };
+        for rule in &self.rules {
+            let mut from_l = 0.0;
+            let mut from_r = 0.0;
+            for term in &rule.terms {
+                if term.source_channel == "L" {
+                    from_l += term.coefficient;
+                } else if term.source_channel == "R" {
+                    from_r += term.coefficient;
+                }
+            }
+            if rule.target_channel == "L" {
+                coeffs.l_from_l = from_l;
+                coeffs.l_from_r = from_r;
+            } else if rule.target_channel == "R" {
+                coeffs.r_from_l = from_l;
+                coeffs.r_from_r = from_r;
+            }
+        }
+        coeffs
+    }
+
     pub fn parse(directive_body: &str) -> Self {
         let mut rules = Vec::new();
 

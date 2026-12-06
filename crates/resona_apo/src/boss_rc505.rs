@@ -426,6 +426,8 @@ pub struct BossEffectState {
     pub bc_mid_lp: BiquadState,
     pub bc_high_hp: BiquadState,
     pub bc_mid_env: f32,
+    pub buf_val1: f32,
+    pub buf_val2: f32,
 }
 
 impl Default for BossEffectState {
@@ -445,51 +447,51 @@ impl Default for BossEffectState {
             iso_cutoff: BiquadState::default(),
             lofi_hp: BiquadState::default(),
             lofi_lp: BiquadState::default(),
-            chorus_buf: vec![0.0; 4096],
+            chorus_buf: Vec::new(),
             chorus_w_idx: 0,
             chorus_lfo: 0.0,
             dist_bottom_filter: BiquadState::default(),
             dist_tone_lp: 0.0,
-            scatter_buf: vec![0.0; 48000],
+            scatter_buf: Vec::new(),
             scatter_w_idx: 0,
             scatter_grain_pos: 0,
             scatter_read_start: 0,
             scatter_pitch_phase: 0.0,
             scatter_active: true,
             scatter_freeze_offset: 0,
-            rev_comb1: vec![0.0; 1116],
+            rev_comb1: Vec::new(),
             rev_comb1_idx: 0,
-            rev_comb2: vec![0.0; 1188],
+            rev_comb2: Vec::new(),
             rev_comb2_idx: 0,
-            rev_comb3: vec![0.0; 1277],
+            rev_comb3: Vec::new(),
             rev_comb3_idx: 0,
-            rev_comb4: vec![0.0; 1356],
+            rev_comb4: Vec::new(),
             rev_comb4_idx: 0,
-            rev_ap1: vec![0.0; 225],
+            rev_ap1: Vec::new(),
             rev_ap1_idx: 0,
-            rev_ap2: vec![0.0; 556],
+            rev_ap2: Vec::new(),
             rev_ap2_idx: 0,
-            pitch_buf: vec![0.0; 4096],
+            pitch_buf: Vec::new(),
             pitch_w_idx: 0,
             pitch_phase1: 0.0,
             pitch_phase2: 1024.0,
             pitch_period: 320.0,
             pitch_zc_count: 0,
             pitch_last_sample: 0.0,
-            flanger_buf: vec![0.0; 2048],
+            flanger_buf: Vec::new(),
             flanger_w_idx: 0,
             flanger_lfo: 0.0,
             phaser_ap_x: [0.0; 4],
             phaser_ap_y: [0.0; 4],
             phaser_lfo: 0.0,
             phaser_last_out: 0.0,
-            delay_buf: vec![0.0; 96000],
+            delay_buf: Vec::new(),
             delay_w_idx: 0,
             delay_lp: 0.0,
             wah_env: 0.0,
             wah_filter: BiquadState::default(),
             fuzz_tone_lp: 0.0,
-            repeat_buf: vec![0.0; 96000],
+            repeat_buf: Vec::new(),
             repeat_w_idx: 0,
             repeat_pos: 0,
             repeat_slice_len: 24000,
@@ -546,6 +548,8 @@ impl Default for BossEffectState {
                 b
             },
             bc_mid_env: 0.0,
+            buf_val1: 0.0,
+            buf_val2: 0.0,
         }
     }
 }
@@ -600,7 +604,7 @@ pub fn parse_boss_directive(raw_body: &str, sample_rate: f32) -> Option<(BossEff
     let eff_lower = eff_str.to_lowercase();
     let mut state = BossEffectState::default();
 
-    if eff_lower.contains("slicer") || eff_lower.contains("нарез") || (eff_lower.contains("slice") && !eff_lower.contains("beatrepeat") && !eff_lower.contains("beat repeat")) {
+    let result = if eff_lower.contains("slicer") || eff_lower.contains("нарез") || (eff_lower.contains("slice") && !eff_lower.contains("beatrepeat") && !eff_lower.contains("beat repeat")) {
         let bpm = json.get("rate").and_then(|v| v.as_f64()).unwrap_or(128.0) as f32;
         let pat_str = json.get("pattern").and_then(|v| v.as_str()).unwrap_or("1/16 Note");
         let subdiv = if pat_str.contains("1/4") {
@@ -940,6 +944,119 @@ pub fn parse_boss_directive(raw_body: &str, sample_rate: f32) -> Option<(BossEff
         Some((BossEffectKind::BroadcastVoice { warmth, presence, comp_drive, mix }, state))
     } else {
         None
+    };
+
+    if let Some((kind, mut st)) = result {
+        ensure_effect_buffers(&kind, &mut st);
+        Some((kind, st))
+    } else {
+        None
+    }
+}
+
+/// Allocates only the delay/reverb/pitch buffers actually required by `kind` (zero bloat for other FX).
+fn ensure_effect_buffers(kind: &BossEffectKind, state: &mut BossEffectState) {
+    match kind {
+        BossEffectKind::Chorus { .. } | BossEffectKind::Vibrato { .. } => {
+            if state.chorus_buf.is_empty() { state.chorus_buf.resize(4096, 0.0); }
+        }
+        BossEffectKind::Scatter { .. } => {
+            if state.scatter_buf.is_empty() { state.scatter_buf.resize(48000, 0.0); }
+        }
+        BossEffectKind::Reverb { .. } => {
+            if state.rev_comb1.is_empty() { state.rev_comb1.resize(1116, 0.0); }
+            if state.rev_comb2.is_empty() { state.rev_comb2.resize(1188, 0.0); }
+            if state.rev_comb3.is_empty() { state.rev_comb3.resize(1277, 0.0); }
+            if state.rev_comb4.is_empty() { state.rev_comb4.resize(1356, 0.0); }
+            if state.rev_ap1.is_empty() { state.rev_ap1.resize(225, 0.0); }
+            if state.rev_ap2.is_empty() { state.rev_ap2.resize(556, 0.0); }
+        }
+        BossEffectKind::RoomReverb { .. } => {
+            if state.rev_comb1.is_empty() { state.rev_comb1.resize(1116, 0.0); }
+            if state.rev_comb2.is_empty() { state.rev_comb2.resize(1188, 0.0); }
+        }
+        BossEffectKind::HallReverb { .. } => {
+            if state.rev_comb1.is_empty() { state.rev_comb1.resize(1116, 0.0); }
+            if state.rev_comb3.is_empty() { state.rev_comb3.resize(1277, 0.0); }
+        }
+        BossEffectKind::PlateReverb { .. } => {
+            if state.rev_ap1.is_empty() { state.rev_ap1.resize(225, 0.0); }
+            if state.rev_ap2.is_empty() { state.rev_ap2.resize(556, 0.0); }
+        }
+        BossEffectKind::SpringReverb { .. } => {
+            if state.rev_comb4.is_empty() { state.rev_comb4.resize(1356, 0.0); }
+        }
+        BossEffectKind::PitchShift { .. }
+        | BossEffectKind::AutoPitch { .. }
+        | BossEffectKind::Robot { .. }
+        | BossEffectKind::Harmony { .. }
+        | BossEffectKind::Transpose { .. } => {
+            if state.pitch_buf.is_empty() { state.pitch_buf.resize(4096, 0.0); }
+        }
+        BossEffectKind::Flanger { .. } => {
+            if state.flanger_buf.is_empty() { state.flanger_buf.resize(2048, 0.0); }
+        }
+        BossEffectKind::Delay { .. }
+        | BossEffectKind::PanningDelay { .. }
+        | BossEffectKind::TapeEcho { .. }
+        | BossEffectKind::WarpDelay { .. }
+        | BossEffectKind::TwistDelay { .. }
+        | BossEffectKind::GranularDelay { .. }
+        | BossEffectKind::BeatShift { .. } => {
+            if state.delay_buf.is_empty() { state.delay_buf.resize(96000, 0.0); }
+        }
+        BossEffectKind::BeatRepeat { .. } => {
+            if state.repeat_buf.is_empty() { state.repeat_buf.resize(96000, 0.0); }
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn compute_buf_vals(kind: &BossEffectKind, sample_rate: f32) -> (f32, f32) {
+    let one_pole_alpha = |fc: f32| -> f32 {
+        let dt = 1.0 / sample_rate;
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * fc);
+        dt / (rc + dt)
+    };
+    match kind {
+        BossEffectKind::Vinyl { tone_fc, .. } => (one_pole_alpha(tone_fc.clamp(1000.0, 18000.0)), 0.0),
+        BossEffectKind::Vocoder { pitch_st, .. } => ((130.81 * 2.0f32.powf(*pitch_st / 12.0)).clamp(55.0, 600.0), 0.0),
+        BossEffectKind::Distortion { tone, .. }
+        | BossEffectKind::Overdrive { tone, .. }
+        | BossEffectKind::MetalDs { tone, .. }
+        | BossEffectKind::OctFuzz { tone, .. }
+        | BossEffectKind::Crunch { tone, .. } => (one_pole_alpha(tone.clamp(800.0, 16000.0)), 0.0),
+        BossEffectKind::Preamp { tone, .. } => (one_pole_alpha(tone.clamp(800.0, 18000.0)), 0.0),
+        BossEffectKind::Fuzz { tone, .. } => (one_pole_alpha(tone.clamp(800.0, 16000.0)), 0.0),
+        BossEffectKind::Synth { cutoff, .. } => (one_pole_alpha(cutoff.clamp(300.0, 16000.0)), 0.0),
+        BossEffectKind::Delay { damp_fc, .. } => (one_pole_alpha(damp_fc.clamp(1000.0, 18000.0)), 0.0),
+        BossEffectKind::Reverb { decay_time, .. } => ((0.5f32).powf(0.05 / decay_time.max(0.2)).clamp(0.4, 0.94), 0.0),
+        BossEffectKind::PlateReverb { decay, .. } => ((0.45f32).powf(0.05 / decay.max(0.2)).clamp(0.3, 0.92), 0.0),
+        BossEffectKind::PitchShift { semitones, fine_cents, .. } => (2.0f32.powf((*semitones + *fine_cents * 0.01) / 12.0), 0.0),
+        BossEffectKind::Robot { pitch_st, .. } => ((130.81 * 2.0f32.powf(*pitch_st / 12.0)).clamp(55.0, 520.0), 0.0),
+        BossEffectKind::Harmony { interval, .. } => (2.0f32.powf(*interval / 12.0), 0.0),
+        BossEffectKind::Transpose { semitones, .. } => (2.0f32.powf(*semitones / 12.0), 0.0),
+        BossEffectKind::Limiter { threshold_db, ceiling_db } => (10.0f32.powf(threshold_db / 20.0), 10.0f32.powf(ceiling_db / 20.0)),
+        _ => (0.0, 0.0),
+    }
+}
+
+#[inline(never)]
+pub fn process_boss_effect_buffer(
+    kind: &BossEffectKind,
+    state: &mut BossEffectState,
+    samples: &mut [f32],
+    channel_offset: usize,
+    stride: usize,
+    sample_rate: f32,
+) {
+    ensure_effect_buffers(kind, state);
+    let (v1, v2) = compute_buf_vals(kind, sample_rate);
+    state.buf_val1 = v1;
+    state.buf_val2 = v2;
+    for s in samples[channel_offset..].iter_mut().step_by(stride) {
+        *s = process_boss_effect(kind, state, *s, sample_rate);
     }
 }
 
@@ -1005,7 +1122,6 @@ fn shift_pitch_dual_head(
     s1 * w1 + s2 * w2
 }
 
-#[inline(always)]
 pub fn process_boss_effect(
     kind: &BossEffectKind,
     state: &mut BossEffectState,
@@ -1027,7 +1143,7 @@ pub fn process_boss_effect(
             sample * state.slicer_gain_smooth
         }
 
-        BossEffectKind::Vinyl { tone_fc, crackle_level, .. } => {
+        BossEffectKind::Vinyl { crackle_level, .. } => {
             state.rng_state = state.rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
             let is_crackle = (state.rng_state & 0x1FFF) < (*crackle_level * 50.0) as u32;
             let crackle_sample = if is_crackle {
@@ -1036,15 +1152,12 @@ pub fn process_boss_effect(
                 0.0
             };
 
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * tone_fc.clamp(1000.0, 18000.0));
-            let alpha = dt / (rc + dt);
-            state.vinyl_lp += alpha * (sample - state.vinyl_lp);
+            state.vinyl_lp += state.buf_val1 * (sample - state.vinyl_lp);
             state.vinyl_lp + crackle_sample
         }
 
-        BossEffectKind::Vocoder { pitch_st, robotic, wet } => {
-            let f0 = (130.81 * 2.0f32.powf(*pitch_st / 12.0)).clamp(55.0, 600.0);
+        BossEffectKind::Vocoder { robotic, wet, .. } => {
+            let f0 = state.buf_val1;
             state.vocoder_phase += f0 / sample_rate;
             if state.vocoder_phase >= 1.0 {
                 state.vocoder_phase -= 1.0;
@@ -1119,15 +1232,12 @@ pub fn process_boss_effect(
             (1.0 - mix) * sample + mix * delayed
         }
 
-        BossEffectKind::Distortion { drive, tone, out_gain, .. } => {
+        BossEffectKind::Distortion { drive, out_gain, .. } => {
             let s_bottom = state.dist_bottom_filter.process(sample);
             let x = s_bottom * (1.0 + drive * 10.0);
             let overdriven = ((x + 0.15).tanh() - 0.15f32.tanh()) * 0.85;
 
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * tone.clamp(800.0, 18000.0));
-            let alpha = dt / (rc + dt);
-            state.dist_tone_lp += alpha * (overdriven - state.dist_tone_lp);
+            state.dist_tone_lp += state.buf_val1 * (overdriven - state.dist_tone_lp);
             state.dist_tone_lp * out_gain
         }
 
@@ -1217,10 +1327,10 @@ pub fn process_boss_effect(
             (1.0 - mix) * sample + mix * grain_s
         }
 
-        BossEffectKind::Reverb { decay_time, mix, .. } => {
+        BossEffectKind::Reverb { mix, .. } => {
             let comb_lens = [1116, 1188, 1277, 1356];
             let allpass_lens = [225, 556];
-            let fb = (0.5f32).powf(0.05 / decay_time.max(0.2)).clamp(0.4, 0.94);
+            let fb = state.buf_val1;
 
             let mut combs_sum = 0.0f32;
 
@@ -1259,8 +1369,8 @@ pub fn process_boss_effect(
             (1.0 - mix) * sample + mix * ap2_out
         }
 
-        BossEffectKind::PitchShift { semitones, fine_cents, formant, mix } => {
-            let ratio = 2.0f32.powf((*semitones + *fine_cents * 0.01) / 12.0);
+        BossEffectKind::PitchShift { formant, mix, .. } => {
+            let ratio = state.buf_val1;
 
             // Pitch tracking for real-time Pitch-Synchronous Granular Shift
             state.pitch_zc_count += 1;
@@ -1361,7 +1471,7 @@ pub fn process_boss_effect(
             (1.0 - mix) * sample + mix * cur_in
         }
 
-        BossEffectKind::Delay { time_ms, feedback, damp_fc, reverse, mix } => {
+        BossEffectKind::Delay { time_ms, feedback, reverse, mix, .. } => {
             let buf_cap = state.delay_buf.len();
             let delay_samples = ((*time_ms * 0.001) * sample_rate).clamp(10.0, (buf_cap - 128) as f32);
             let cur_w = state.delay_w_idx;
@@ -1379,10 +1489,7 @@ pub fn process_boss_effect(
                 state.delay_buf[i0] * (1.0 - frac) + state.delay_buf[i1] * frac
             };
 
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * damp_fc.clamp(1000.0, 18000.0));
-            let alpha = dt / (rc + dt);
-            state.delay_lp += alpha * (delayed - state.delay_lp);
+            state.delay_lp += state.buf_val1 * (delayed - state.delay_lp);
 
             state.delay_buf[cur_w] = sample + state.delay_lp * feedback.clamp(0.0, 0.95);
             state.delay_w_idx = (cur_w + 1) % buf_cap;
@@ -1398,16 +1505,13 @@ pub fn process_boss_effect(
             (1.0 - mix) * sample + mix * filtered
         }
 
-        BossEffectKind::Fuzz { drive, tone, sustain, out_gain } => {
+        BossEffectKind::Fuzz { drive, sustain, out_gain, .. } => {
             let x = sample * (1.0 + sustain * 10.0) * (1.0 + drive * 16.0);
             let sign = if x >= 0.0 { 1.0 } else { -1.0 };
             let abs_x = x.abs();
             let saturated = sign * (1.0 - (-abs_x).exp()) * 0.9 + 0.1 * (x / (1.0 + abs_x));
 
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * tone.clamp(800.0, 16000.0));
-            let alpha = dt / (rc + dt);
-            state.fuzz_tone_lp += alpha * (saturated - state.fuzz_tone_lp);
+            state.fuzz_tone_lp += state.buf_val1 * (saturated - state.fuzz_tone_lp);
             state.fuzz_tone_lp * out_gain
         }
 
@@ -1474,11 +1578,11 @@ pub fn process_boss_effect(
             }
         }
 
-        BossEffectKind::Robot { pitch_st, robotic, mix } => {
+        BossEffectKind::Robot { robotic, mix, .. } => {
             // Roland BOSS RC-505 / VT-4 Authentic Robot Voice:
             // Locks the fundamental vocal pitch to the designated note (f0 = 130.81 * 2^(pitch_st / 12))
             // with zero pitch glide, while preserving vocal tract formants and word clarity.
-            let f0 = (130.81 * 2.0f32.powf(*pitch_st / 12.0)).clamp(55.0, 520.0);
+            let f0 = state.buf_val1;
             let target_period = (sample_rate / f0).clamp(32.0, 1024.0);
 
             // Pitch tracking: detects fundamental period of incoming voice
@@ -1523,8 +1627,8 @@ pub fn process_boss_effect(
             }
         }
 
-        BossEffectKind::Harmony { interval, mix } => {
-            let ratio = 2.0f32.powf(*interval / 12.0);
+        BossEffectKind::Harmony { mix, .. } => {
+            let ratio = state.buf_val1;
             let shifted = shift_pitch_dual_head(
                 sample,
                 ratio,
@@ -1536,8 +1640,8 @@ pub fn process_boss_effect(
             (1.0 - *mix) * sample + *mix * (sample * 0.5 + shifted * 0.5)
         }
 
-        BossEffectKind::Transpose { semitones, mix } => {
-            let ratio = 2.0f32.powf(*semitones / 12.0);
+        BossEffectKind::Transpose { mix, .. } => {
+            let ratio = state.buf_val1;
             let shifted = shift_pitch_dual_head(
                 sample,
                 ratio,
@@ -1629,68 +1733,50 @@ pub fn process_boss_effect(
             (1.0 - mix) * sample + mix * filtered
         }
 
-        BossEffectKind::Synth { cutoff, mix, .. } => {
+        BossEffectKind::Synth { mix, .. } => {
             state.synth_phase += 130.0 / sample_rate;
             if state.synth_phase >= 1.0 { state.synth_phase -= 1.0; }
             let saw = state.synth_phase * 2.0 - 1.0;
             let env = sample.abs() * 3.0;
             let s_out = (saw * env).tanh();
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * cutoff.clamp(300.0, 16000.0));
-            let alpha = dt / (rc + dt);
-            state.fuzz_tone_lp += alpha * (s_out - state.fuzz_tone_lp);
+            state.fuzz_tone_lp += state.buf_val1 * (s_out - state.fuzz_tone_lp);
             (1.0 - mix) * sample + mix * state.fuzz_tone_lp
         }
 
-        BossEffectKind::Overdrive { drive, tone, mix } => {
+        BossEffectKind::Overdrive { drive, mix, .. } => {
             let x = sample * (1.0 + drive * 9.0);
             let od = (x + 0.1).tanh() - 0.1f32.tanh();
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * tone.clamp(800.0, 16000.0));
-            let alpha = dt / (rc + dt);
-            state.dist_tone_lp += alpha * (od - state.dist_tone_lp);
+            state.dist_tone_lp += state.buf_val1 * (od - state.dist_tone_lp);
             (1.0 - mix) * sample + mix * state.dist_tone_lp
         }
 
-        BossEffectKind::MetalDs { gain, tone, out_gain } => {
+        BossEffectKind::MetalDs { gain, out_gain, .. } => {
             let s_scoop = state.generic_filter1.process(sample);
             let x = s_scoop * (1.0 + gain * 25.0);
             let clipped = x.clamp(-0.85, 0.85) * 1.15;
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * tone.clamp(800.0, 16000.0));
-            let alpha = dt / (rc + dt);
-            state.fuzz_tone_lp += alpha * (clipped - state.fuzz_tone_lp);
+            state.fuzz_tone_lp += state.buf_val1 * (clipped - state.fuzz_tone_lp);
             state.fuzz_tone_lp * out_gain
         }
 
-        BossEffectKind::OctFuzz { drive, tone, out_gain } => {
+        BossEffectKind::OctFuzz { drive, out_gain, .. } => {
             let rect = sample.abs() * 2.0 - 0.5;
             let x = rect * (1.0 + drive * 15.0);
             let fuzzed = (x / (1.0 + x.abs())).clamp(-1.0, 1.0);
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * tone.clamp(800.0, 16000.0));
-            let alpha = dt / (rc + dt);
-            state.fuzz_tone_lp += alpha * (fuzzed - state.fuzz_tone_lp);
+            state.fuzz_tone_lp += state.buf_val1 * (fuzzed - state.fuzz_tone_lp);
             state.fuzz_tone_lp * out_gain
         }
 
-        BossEffectKind::Crunch { gain, tone, out_gain } => {
+        BossEffectKind::Crunch { gain, out_gain, .. } => {
             let x = sample * (1.0 + gain * 6.0);
             let crunch = (x * 1.2).tanh() * 0.9;
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * tone.clamp(800.0, 16000.0));
-            let alpha = dt / (rc + dt);
-            state.dist_tone_lp += alpha * (crunch - state.dist_tone_lp);
+            state.dist_tone_lp += state.buf_val1 * (crunch - state.dist_tone_lp);
             state.dist_tone_lp * out_gain
         }
 
-        BossEffectKind::Preamp { drive, tone, out_gain } => {
+        BossEffectKind::Preamp { drive, out_gain, .. } => {
             let x = sample * (1.0 + drive * 4.0);
             let warm = x + 0.15 * x * x - 0.05 * x * x * x;
-            let dt = 1.0 / sample_rate;
-            let rc = 1.0 / (2.0 * std::f32::consts::PI * tone.clamp(800.0, 18000.0));
-            let alpha = dt / (rc + dt);
-            state.dist_tone_lp += alpha * (warm - state.dist_tone_lp);
+            state.dist_tone_lp += state.buf_val1 * (warm - state.dist_tone_lp);
             state.dist_tone_lp * out_gain
         }
 
@@ -1707,9 +1793,9 @@ pub fn process_boss_effect(
             sample * gain
         }
 
-        BossEffectKind::Limiter { threshold_db, ceiling_db } => {
-            let thresh = 10.0f32.powf(threshold_db / 20.0);
-            let ceiling = 10.0f32.powf(ceiling_db / 20.0);
+        BossEffectKind::Limiter { .. } => {
+            let thresh = state.buf_val1;
+            let ceiling = state.buf_val2;
             let clamped = sample.clamp(-thresh, thresh) * (ceiling / thresh);
             clamped
         }
@@ -1834,8 +1920,8 @@ pub fn process_boss_effect(
             (1.0 - mix) * sample + mix * out
         }
 
-        BossEffectKind::PlateReverb { decay, mix, .. } => {
-            let fb = (0.45f32).powf(0.05 / decay.max(0.2)).clamp(0.3, 0.92);
+        BossEffectKind::PlateReverb { mix, .. } => {
+            let fb = state.buf_val1;
             let ap1 = state.rev_ap1[state.rev_ap1_idx];
             state.rev_ap1[state.rev_ap1_idx] = sample + ap1 * fb;
             state.rev_ap1_idx = (state.rev_ap1_idx + 1) % 225;

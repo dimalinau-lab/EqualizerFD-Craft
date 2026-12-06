@@ -2,13 +2,18 @@ use resona_apo::dsp::ResonaDspEngine;
 
 #[test]
 fn test_live_vst_chain() {
-    let cfg = r#"
-# [VSTPlugin: reagate] Params: {"thresh":-38,"attack":2,"hold":60,"release":150,"preopen":2}
-VSTPlugin: Library "D:\testik\vst_plugins\reagate-standalone.dll"
-"#;
+    let vst_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("vst_plugins")
+        .join("reagate-standalone.dll");
+    let cfg = format!(
+        "# [VSTPlugin: reagate] Params: {{\"thresh\":-38,\"attack\":2,\"hold\":60,\"release\":150,\"preopen\":2}}\nVSTPlugin: Library \"{}\"\n",
+        vst_path.display()
+    );
 
     let mut engine = ResonaDspEngine::new(48000.0, 2);
-    engine.sync_from_config_text(cfg);
+    engine.sync_from_config_text(&cfg);
 
     assert_eq!(engine.vst_plugins.len(), 1, "Should have 1 active VST plugin");
 

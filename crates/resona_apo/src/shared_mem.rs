@@ -1,6 +1,7 @@
 //! Shared Memory Inter-Process Communication (IPC)
 //! Maps Global\ResonaDSP_SharedMemory with low-integrity / everyone access
 //! Enables zero-latency parameter updates and live VU-meter feedback between ResonaDSP.exe and audiodg.exe
+#![allow(non_snake_case)]
 
 use std::ffi::c_void;
 use std::ptr;
@@ -31,6 +32,8 @@ impl Default for SharedFilter {
     }
 }
 
+pub const MAX_SHARED_CONFIG_BYTES: usize = 65536;
+
 #[repr(C)]
 #[derive(Debug)]
 pub struct ResonaSharedMemory {
@@ -51,7 +54,8 @@ pub struct ResonaSharedMemory {
     pub rnnoise_strength: f32,
     pub spectrum_bins: [f32; 32],
     pub config_len: u32,
-    pub config_bytes: [u8; 8192],
+    pub config_truncated: u32,
+    pub config_bytes: [u8; MAX_SHARED_CONFIG_BYTES],
     pub ai_engine_mode: u32, // 0 = RNNoise fallback, 1 = DeepFilterNet3 Low-Latency
     pub ai_lsnr_db: f32,
 }
@@ -76,7 +80,8 @@ impl Default for ResonaSharedMemory {
             rnnoise_strength: 1.0,
             spectrum_bins: [0.0; 32],
             config_len: 0,
-            config_bytes: [0u8; 8192],
+            config_truncated: 0,
+            config_bytes: [0u8; MAX_SHARED_CONFIG_BYTES],
             ai_engine_mode: 0,
             ai_lsnr_db: -15.0,
         }

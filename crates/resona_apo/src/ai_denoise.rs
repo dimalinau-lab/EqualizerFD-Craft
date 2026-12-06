@@ -28,11 +28,21 @@ fn find_model_path() -> Option<PathBuf> {
         }
     }
 
-    candidates.push(PathBuf::from(r"d:\testik\models\DeepFilterNet3_ll_onnx.tar.gz"));
+    candidates.push(PathBuf::from("models/DeepFilterNet3_ll_onnx.tar.gz"));
+    candidates.push(PathBuf::from(
+        r"C:\Program Files\EqualizerFD-Craft\models\DeepFilterNet3_ll_onnx.tar.gz",
+    ));
     candidates.push(PathBuf::from(
         r"C:\Program Files\EqualizerAPO\models\DeepFilterNet3_ll_onnx.tar.gz",
     ));
-    candidates.push(PathBuf::from("models/DeepFilterNet3_ll_onnx.tar.gz"));
+    #[cfg(test)]
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("models")
+            .join("DeepFilterNet3_ll_onnx.tar.gz"),
+    );
 
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -643,17 +653,15 @@ impl NeuralDenoiser {
         self.sync_model_strength();
 
         // Detect if stereo buffer is actually mono/dual-mono (common for USB mics & WASAPI bridge)
-        let mut max_lr_diff = 0.0f32;
+        let mut frame_is_true_stereo = false;
         if ch_cnt >= 2 {
             for frame in samples.chunks_exact(ch_cnt) {
-                let d = (frame[0] - frame[1]).abs();
-                if d > max_lr_diff {
-                    max_lr_diff = d;
+                if (frame[0] - frame[1]).abs() > 1e-4 {
+                    frame_is_true_stereo = true;
+                    break;
                 }
             }
         }
-
-        let frame_is_true_stereo = ch_cnt >= 2 && max_lr_diff > 1e-4;
         if frame_is_true_stereo {
             self.true_stereo_streak = (self.true_stereo_streak + 1).min(100);
         } else {

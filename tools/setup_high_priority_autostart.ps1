@@ -18,8 +18,8 @@ Write-Host "Configuring high-priority instant autostart for: $ExePath"
 # 1. Disable Windows Explorer Startup Delay (0 ms instead of default 10-30s delay)
 reg.exe add "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" /v "StartupDelayInMSec" /t REG_DWORD /d 0 /f
 
-# 2. Add standard Run key as secondary backup
-reg.exe add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "EqualizerFDCraft" /t REG_SZ /d "`"$ExePath`"" /f
+# 2. Add standard Run key as secondary backup (start minimized in tray)
+reg.exe add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "EqualizerFDCraft" /t REG_SZ /d "`"$ExePath`" --minimized" /f
 
 # 3. Create high-priority Scheduled Task XML (Priority 4, RunLevel Highest, Delay 0s)
 $xml = @"
@@ -64,6 +64,7 @@ $xml = @"
   <Actions Context="Author">
     <Exec>
       <Command>$ExePath</Command>
+      <Arguments>--minimized</Arguments>
     </Exec>
   </Actions>
 </Task>

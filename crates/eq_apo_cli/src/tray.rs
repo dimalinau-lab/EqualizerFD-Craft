@@ -30,25 +30,23 @@ const ID_TRAY_OPEN_FOLDER: usize = 1005;
 const ID_TRAY_EXIT: usize = 1006;
 
 static TRAY_STARTED: AtomicBool = AtomicBool::new(false);
-static COMPANION_RUNNING: AtomicBool = AtomicBool::new(false);
 static mut GLOBAL_TRAY_HWND: HWND = HWND(std::ptr::null_mut());
 static mut WM_TASKBAR_CREATED: u32 = 0;
 
-fn is_companion_active() -> bool {
-    if COMPANION_RUNNING.load(Ordering::Relaxed) {
-        return true;
-    }
+pub fn remove_tray_icon() {
     unsafe {
-        use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
-        if let Ok(handle) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, windows::core::w!("EqualizerFDCraftTrayMutex")) {
-            if !handle.is_invalid() {
-                let _ = windows::Win32::Foundation::CloseHandle(handle);
-                COMPANION_RUNNING.store(true, Ordering::Relaxed);
-                return true;
-            }
+        if !GLOBAL_TRAY_HWND.0.is_null() {
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: GLOBAL_TRAY_HWND,
+                uID: 1,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = PostMessageW(GLOBAL_TRAY_HWND, WM_DESTROY, WPARAM(0), LPARAM(0));
+            GLOBAL_TRAY_HWND = HWND(std::ptr::null_mut());
         }
     }
-    false
 }
 
 fn load_tray_icon() -> HICON {
@@ -59,7 +57,6 @@ fn load_tray_icon() -> HICON {
             std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("icon.ico"))),
             Some(std::path::PathBuf::from("EqualizerFD-Craft.ico")),
             Some(std::path::PathBuf::from("icon.ico")),
-            Some(std::path::PathBuf::from(r"D:\testik\EqualizerFD-Craft.ico")),
         ];
 
         for opt_path in candidate_paths.into_iter().flatten() {
@@ -123,7 +120,6 @@ struct NotifyIconData952 {
 fn add_or_update_tray_icon(hwnd: HWND) -> bool {
     unsafe {
         let icon = load_tray_icon();
-        println!("load_tray_icon handle: {:?}", icon.0);
 
         // 1. Try with custom 952-byte struct
         let mut d952 = NotifyIconData952 {
@@ -147,10 +143,7 @@ fn add_or_update_tray_icon(hwnd: HWND) -> bool {
             d952.tip[i] = c;
         }
 
-        println!("d952 size: {}", d952.cb_size);
         let res952 = Shell_NotifyIconW(NIM_ADD, &d952 as *const _ as *const NOTIFYICONDATAW);
-        let err952 = GetLastError();
-        println!("d952 NIM_ADD res: {}, err: {:?}", res952.as_bool(), err952);
         if res952.as_bool() {
             return true;
         }
@@ -166,11 +159,18 @@ fn add_or_update_tray_icon(hwnd: HWND) -> bool {
             ..Default::default()
         };
         set_tooltip(&mut nid, "Equalizer FD CRAFT - Studio Audio Engine");
-        let res976 = Shell_NotifyIconW(NIM_ADD, &nid);
-        let err976 = GetLastError();
-        println!("d976 NIM_ADD res: {}, err: {:?}", res976.as_bool(), err976);
-        res976.as_bool()
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
     }
+}
+
+pub fn refresh_tray_tooltip() {
+    let is_en = crate::server::current_language() == "en";
+    let status_text = if crate::server::is_stream_active() {
+        if is_en { "WASAPI Audio Bridge: Active" } else { "WASAPI аудиомост: В эфире" }
+    } else {
+        if is_en { "Studio Audio Engine" } else { "Студийный аудиодвижок" }
+    };
+    update_tray_tooltip(status_text);
 }
 
 pub fn update_tray_tooltip(status_text: &str) {
@@ -197,15 +197,9 @@ unsafe extern "system" fn tray_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg != 0x0200 && msg != 0x0084 && msg != 0x0020 {
-        // Exclude mouse move and hit test spam
-        println!("tray_wndproc msg: 0x{:04X}", msg);
-    }
     if WM_TASKBAR_CREATED != 0 && msg == WM_TASKBAR_CREATED {
-        // Explorer restarted, recreate the tray icon ONLY if companion is not active
-        if !is_companion_active() {
-            add_or_update_tray_icon(hwnd);
-        }
+        // Explorer restarted, recreate the tray icon
+        add_or_update_tray_icon(hwnd);
         return LRESULT(0);
     }
 
@@ -223,19 +217,21 @@ unsafe extern "system" fn tray_wndproc(
                     if let Ok(hmenu) = CreatePopupMenu() {
                         let is_active = crate::server::is_stream_active();
                         let is_auto = crate::server::check_autostart_status();
+                        let is_en = crate::server::current_language() == "en";
 
-                        let stream_label = if is_active {
-                            "WASAPI аудиомост: [В ЭФИРЕ] (клик для паузы)"
-                        } else {
-                            "WASAPI аудиомост: [Пауза] (клик для запуска)"
+                        let stream_label = match (is_en, is_active) {
+                            (true, true) => "WASAPI Audio Bridge: [LIVE] (click to pause)",
+                            (true, false) => "WASAPI Audio Bridge: [Paused] (click to start)",
+                            (false, true) => "WASAPI аудиомост: [В ЭФИРЕ] (клик для паузы)",
+                            (false, false) => "WASAPI аудиомост: [Пауза] (клик для запуска)",
                         };
 
-                        let open_str: Vec<u16> = "Открыть Equalizer FD CRAFT\0".encode_utf16().collect();
+                        let open_str: Vec<u16> = if is_en { "Open Equalizer FD CRAFT\0" } else { "Открыть Equalizer FD CRAFT\0" }.encode_utf16().collect();
                         let stream_str: Vec<u16> = format!("{}\0", stream_label).encode_utf16().collect();
-                        let auto_str: Vec<u16> = "Автозагрузка с Windows\0".encode_utf16().collect();
-                        let restart_str: Vec<u16> = "Перезапустить аудиослужбу (audiodg.exe)\0".encode_utf16().collect();
-                        let folder_str: Vec<u16> = "Открыть папку с пресетами и VST\0".encode_utf16().collect();
-                        let exit_str: Vec<u16> = "Выход\0".encode_utf16().collect();
+                        let auto_str: Vec<u16> = if is_en { "Launch on Windows Startup\0" } else { "Автозагрузка с Windows\0" }.encode_utf16().collect();
+                        let restart_str: Vec<u16> = if is_en { "Restart Audio Service (audiodg.exe)\0" } else { "Перезапустить аудиослужбу (audiodg.exe)\0" }.encode_utf16().collect();
+                        let folder_str: Vec<u16> = if is_en { "Open Presets & VST Folder\0" } else { "Открыть папку с пресетами и VST\0" }.encode_utf16().collect();
+                        let exit_str: Vec<u16> = if is_en { "Exit\0" } else { "Выход\0" }.encode_utf16().collect();
 
                         let _ = AppendMenuW(hmenu, MF_STRING, ID_TRAY_OPEN, windows::core::PCWSTR(open_str.as_ptr()));
                         let _ = AppendMenuW(hmenu, MF_STRING, ID_TRAY_STREAM, windows::core::PCWSTR(stream_str.as_ptr()));
@@ -287,19 +283,14 @@ unsafe extern "system" fn tray_wndproc(
                     crate::devices::restart_audio_engine();
                 }
                 ID_TRAY_OPEN_FOLDER => {
-                    let _ = std::process::Command::new("explorer.exe").arg(".").spawn();
+                    let dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
                 }
                 ID_TRAY_EXIT => {
-                    let nid = NOTIFYICONDATAW {
-                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                        hWnd: hwnd,
-                        uID: 1,
-                        ..Default::default()
-                    };
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-                    let _ = DestroyWindow(hwnd);
-                    crate::window_manager::kill_app_browser_processes();
-                    std::process::exit(0);
+                    crate::shutdown_application();
                 }
                 _ => {}
             }
@@ -347,28 +338,7 @@ pub fn start_tray_service() {
         return;
     }
 
-    // 1. Try launching the specialized EqualizerTray companion
-    let candidate_tray_paths = [
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("EqualizerTray.exe"))),
-        Some(std::path::PathBuf::from("EqualizerTray.exe")),
-        Some(std::path::PathBuf::from(r"D:\testik\EqualizerTray.exe")),
-    ];
-
-    let my_pid = std::process::id();
-    for opt_path in candidate_tray_paths.into_iter().flatten() {
-        if opt_path.exists() {
-            if let Ok(_) = std::process::Command::new(&opt_path)
-                .arg(format!("/parent:{}", my_pid))
-                .spawn()
-            {
-                println!("[Tray Service] Started EqualizerTray companion: {:?}", opt_path);
-                COMPANION_RUNNING.store(true, Ordering::SeqCst);
-                break;
-            }
-        }
-    }
-
-    // 2. Hidden Win32 message window for system power management (WM_POWERBROADCAST) and fallback tray
+    // Native Win32 tray & system power management (WM_POWERBROADCAST) — zero .NET CLR startup overhead
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let class_name = w!("EqualizerFDCraftTrayClass");
@@ -412,13 +382,11 @@ pub fn start_tray_service() {
 
         GLOBAL_TRAY_HWND = hwnd;
 
-        // Register tray icon if companion tray is not active
-        if !is_companion_active() {
-            let ok = add_or_update_tray_icon(hwnd);
-            if !ok {
-                let err = GetLastError();
-                eprintln!("[Native Tray] Shell_NotifyIconW(NIM_ADD) failed with error: {:?}", err);
-            }
+        // Register native Win32 tray icon
+        let ok = add_or_update_tray_icon(hwnd);
+        if !ok {
+            let err = GetLastError();
+            eprintln!("[Native Tray] Shell_NotifyIconW(NIM_ADD) failed with error: {:?}", err);
         }
 
         let mut msg = MSG::default();

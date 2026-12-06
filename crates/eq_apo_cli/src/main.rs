@@ -25,10 +25,15 @@ fn main() {
 
     let args: Vec<String> = env::args().collect();
 
-    if args.len() < 2 || args[1] == "gui" || args[1] == "editor" {
-        // Default desktop application mode (double-click or 'editor')
+    let start_minimized = args.iter().skip(1).any(|a| {
+        matches!(a.as_str(), "--minimized" | "--tray" | "--hidden" | "minimized" | "tray")
+    });
+    let wait_exit = args.iter().skip(1).any(|a| a == "--wait-exit");
+
+    if args.len() < 2 || start_minimized || wait_exit || args[1] == "gui" || args[1] == "editor" {
+        // Default desktop application mode (double-click, 'editor', or autostart '--minimized')
         updater::cleanup_previous_update();
-        launch_desktop_program();
+        launch_desktop_program(start_minimized, wait_exit);
         return;
     }
 
@@ -106,8 +111,8 @@ fn main() {
             let ep_type = &args[3];
             let endpoints = devices::enumerate_endpoints(ep_type);
             if let Some(ep) = endpoints.iter().find(|e| e.guid.eq_ignore_ascii_case(guid)) {
-                let out_dir = Path::new(r"d:\testik\replica");
-                match devices::create_registry_backup(ep, out_dir) {
+                let backup_dir = server::get_backups_dir();
+                match devices::create_registry_backup(ep, &backup_dir) {
                     Ok(path) => println!("Backup successfully written to '{}'", path),
                     Err(e) => eprintln!("Backup failed: {}", e),
                 }
@@ -268,36 +273,81 @@ pub fn open_or_focus_editor() {
     launch_browser_window(&app_url);
 }
 
-pub fn launch_desktop_program() {
-    if is_another_instance_running() && server::is_server_alive(APP_PORT) {
+pub fn shutdown_application() -> ! {
+    server::stop_all_audio_streams();
+    tray::remove_tray_icon();
+    window_manager::kill_app_browser_processes();
+    std::process::exit(0);
+}
+
+pub fn launch_desktop_program(start_minimized: bool, wait_exit: bool) {
+    let mut another_running = is_another_instance_running();
+    if another_running && wait_exit {
+        // Elevation / restart handoff: wait up to 5s for the previous instance to release the mutex
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            another_running = is_another_instance_running();
+            if !another_running {
+                break;
+            }
+        }
+    }
+
+    if another_running {
+        // Wait briefly in case the primary instance is still starting its embedded HTTP server
+        for _ in 0..50 {
+            if server::is_server_alive(APP_PORT) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if start_minimized {
+            return;
+        }
         if window_manager::focus_existing_window() {
             return;
         }
-        open_or_focus_editor();
+        if server::is_server_alive(APP_PORT) {
+            open_or_focus_editor();
+        }
         return;
     }
 
-    // 1. Ensure ACL permissions for VST plugins in the background (non-blocking)
+    // 1. Ensure ACL permissions for VST plugins once per version & migrate autostart flag in background
     std::thread::spawn(|| {
-        devices::ensure_vst_permissions();
+        server::migrate_autostart_flag();
+        let local_app = std::env::var("LOCALAPPDATA")
+            .unwrap_or_else(|_| r"C:\Users\Default\AppData\Local".to_string());
+        let marker_dir = format!(r"{}\EqualizerFDCraft", local_app);
+        let marker_file = format!(r"{}\.vst_acl_version", marker_dir);
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        let already_done = std::fs::read_to_string(&marker_file)
+            .map(|s| s.trim() == cur_ver)
+            .unwrap_or(false);
+        if !already_done {
+            devices::ensure_vst_permissions();
+            let _ = std::fs::create_dir_all(&marker_dir);
+            let _ = std::fs::write(&marker_file, cur_ver);
+        }
     });
 
-    // 2. Start system tray notification area icon & menu
+    // 2. Start native Win32 system tray notification area icon & menu
     tray::start_tray_service();
 
-    // 3. Start background embedded server on port 49200
-    let _ = server::start_embedded_server(APP_PORT);
-
-    // Wait up to 1 second for embedded HTTP server to accept connections
-    for _ in 0..50 {
-        if server::is_server_alive(APP_PORT) {
-            break;
+    // 3. Start background embedded server on port 49200 (accept loop starts before return)
+    if let Err(e) = server::start_embedded_server(APP_PORT) {
+        eprintln!("[Equalizer FD CRAFT] Failed to start embedded HTTP server: {}", e);
+        if !start_minimized && server::is_server_alive(APP_PORT) {
+            open_or_focus_editor();
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        tray::remove_tray_icon();
+        return;
     }
 
-    // 4. Launch standalone desktop application window
-    open_or_focus_editor();
+    // 4. Launch standalone desktop application window unless started minimized (autostart)
+    if !start_minimized {
+        open_or_focus_editor();
+    }
 
     // 5. Monitor application window and cleanly exit when user closes window [X]
     window_manager::wait_for_window_and_monitor();
@@ -328,11 +378,19 @@ fn launch_browser_window(app_url: &str) {
         let _ = std::fs::remove_file(&lock2);
     }
 
-    // Purge stale favicon and hub app caches so Edge reloads the new 4K icon immediately
-    let _ = std::fs::remove_file(format!(r"{}\Favicons", default_dir));
-    let _ = std::fs::remove_file(format!(r"{}\Favicons-journal", default_dir));
-    let _ = std::fs::remove_file(format!(r"{}\HubApps Icons", default_dir));
-    let _ = std::fs::remove_file(format!(r"{}\HubApps Icons-journal", default_dir));
+    // Purge stale favicon and hub app caches only when app version changes
+    let icon_cache_marker = format!(r"{}\.icon_cache_version", profile_dir);
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let cache_fresh = std::fs::read_to_string(&icon_cache_marker)
+        .map(|s| s.trim() == cur_ver)
+        .unwrap_or(false);
+    if !cache_fresh {
+        let _ = std::fs::remove_file(format!(r"{}\Favicons", default_dir));
+        let _ = std::fs::remove_file(format!(r"{}\Favicons-journal", default_dir));
+        let _ = std::fs::remove_file(format!(r"{}\HubApps Icons", default_dir));
+        let _ = std::fs::remove_file(format!(r"{}\HubApps Icons-journal", default_dir));
+        let _ = std::fs::write(&icon_cache_marker, cur_ver);
+    }
 
     let first_run_file = format!(r"{}\FirstLaunchAfterInstallation", profile_dir);
     if !Path::new(&first_run_file).exists() {

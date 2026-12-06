@@ -32,6 +32,12 @@ pub struct AppSettings {
     pub monitor_render: String,
     #[serde(default = "default_monitor_vol")]
     pub monitor_volume: f32,
+    #[serde(default)]
+    pub stream_capture: String,
+    #[serde(default)]
+    pub stream_render: String,
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 fn default_monitor_render() -> String {
@@ -42,6 +48,10 @@ fn default_monitor_vol() -> f32 {
     0.8
 }
 
+fn default_language() -> String {
+    "ru".to_string()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -49,6 +59,170 @@ impl Default for AppSettings {
             monitor_capture: String::new(),
             monitor_render: default_monitor_render(),
             monitor_volume: default_monitor_vol(),
+            stream_capture: String::new(),
+            stream_render: String::new(),
+            language: default_language(),
+        }
+    }
+}
+
+pub fn current_language() -> String {
+    let lang = load_app_settings().language;
+    if lang.eq_ignore_ascii_case("en") {
+        "en".to_string()
+    } else {
+        "ru".to_string()
+    }
+}
+
+pub fn get_backups_dir() -> std::path::PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = std::path::PathBuf::from(local).join("EqualizerFDCraft").join("backups");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    let dir = std::path::PathBuf::from("backups");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn config_named_candidates(clean_name: &str) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join(clean_name));
+        }
+    }
+    paths.push(std::path::PathBuf::from(clean_name));
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        paths.push(std::path::PathBuf::from(local).join("EqualizerFDCraft").join(clean_name));
+    }
+    paths.push(std::path::PathBuf::from(r"C:\Program Files\EqualizerAPO\config").join(clean_name));
+    paths
+}
+
+fn config_search_candidates() -> Vec<std::path::PathBuf> {
+    config_named_candidates("config.txt")
+}
+
+fn read_config_file(clean_name: &str, raw_requested: &str) -> String {
+    for p in config_named_candidates(clean_name) {
+        if let Ok(txt) = std::fs::read_to_string(&p) {
+            return txt;
+        }
+    }
+    std::fs::read_to_string(raw_requested).unwrap_or_default()
+}
+
+fn write_config_to_app_locations(clean_name: &str, content: &str) -> (bool, Option<String>) {
+    let mut any_saved = false;
+    let mut apo_saved = false;
+    let mut apo_err = None;
+
+    // 1. Write to executable directory (portable / installed folder if writable)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if std::fs::write(dir.join(clean_name), content).is_ok() {
+                any_saved = true;
+            }
+        }
+    }
+    // 2. Write to current working directory
+    if std::fs::write(clean_name, content).is_ok() {
+        any_saved = true;
+    }
+    // 3. Write to %LOCALAPPDATA%\EqualizerFDCraft\ (always writable without admin)
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = std::path::PathBuf::from(local).join("EqualizerFDCraft");
+        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::write(dir.join(clean_name), content).is_ok() {
+            any_saved = true;
+        }
+    }
+    // 4. Write to Equalizer APO system config directory
+    let apo_path = std::path::PathBuf::from(r"C:\Program Files\EqualizerAPO\config").join(clean_name);
+    match std::fs::write(&apo_path, content) {
+        Ok(_) => {
+            apo_saved = true;
+        }
+        Err(e) => {
+            apo_err = Some(e.to_string());
+        }
+    }
+    let _ = any_saved;
+    (apo_saved, apo_err)
+}
+
+fn load_active_config_text() -> Option<String> {
+    for path in config_search_candidates() {
+        if let Ok(txt) = std::fs::read_to_string(&path) {
+            return Some(txt);
+        }
+    }
+    None
+}
+
+fn extract_device_from_config(cfg_txt: &str) -> Option<String> {
+    let expanded = eq_apo_core::ConfigFile::expand_includes(cfg_txt, 0);
+    for line in expanded.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Device:") {
+            if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.find('}')) {
+                if close > open {
+                    return Some(trimmed[open..=close].to_string());
+                }
+            }
+            let rest = trimmed["Device:".len()..].trim().trim_matches('"').trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_stream_devices(settings: &AppSettings) -> (String, String) {
+    let cap = if !settings.stream_capture.trim().is_empty() {
+        settings.stream_capture.trim().to_string()
+    } else if let Some(dev) = load_active_config_text().and_then(|t| extract_device_from_config(&t)) {
+        dev
+    } else if !settings.monitor_capture.trim().is_empty() {
+        settings.monitor_capture.trim().to_string()
+    } else {
+        "fifine".to_string()
+    };
+
+    let ren = if !settings.stream_render.trim().is_empty() {
+        settings.stream_render.trim().to_string()
+    } else {
+        "cable".to_string()
+    };
+
+    (cap, ren)
+}
+
+fn resolve_monitor_capture(settings: &AppSettings) -> String {
+    if !settings.monitor_capture.trim().is_empty() {
+        return settings.monitor_capture.trim().to_string();
+    }
+    if let Some(dev) = load_active_config_text().and_then(|t| extract_device_from_config(&t)) {
+        return dev;
+    }
+    if !settings.stream_capture.trim().is_empty() {
+        return settings.stream_capture.trim().to_string();
+    }
+    "fifine".to_string()
+}
+
+pub fn stop_all_audio_streams() {
+    if let Ok(mut lock) = STREAM_CONTROLLER.lock() {
+        if let Some(ref mut ctrl) = *lock {
+            ctrl.stop();
+        }
+    }
+    if let Ok(mut lock) = MONITOR_CONTROLLER.lock() {
+        if let Some(ref mut ctrl) = *lock {
+            ctrl.stop();
         }
     }
 }
@@ -62,26 +236,39 @@ pub fn get_settings_path() -> std::path::PathBuf {
     std::path::PathBuf::from("settings.json")
 }
 
+static CACHED_APP_SETTINGS: Mutex<Option<AppSettings>> = Mutex::new(None);
+
 pub fn load_app_settings() -> AppSettings {
+    if let Ok(guard) = CACHED_APP_SETTINGS.lock() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
+        }
+    }
+
     let p = get_settings_path();
-    if let Ok(txt) = std::fs::read_to_string(&p) {
-        if let Ok(s) = serde_json::from_str::<AppSettings>(&txt) {
-            return s;
-        }
+    let loaded = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|txt| serde_json::from_str::<AppSettings>(&txt).ok())
+        .or_else(|| {
+            std::fs::read_to_string("settings.json")
+                .ok()
+                .and_then(|txt| serde_json::from_str::<AppSettings>(&txt).ok())
+        })
+        .unwrap_or_default();
+
+    if let Ok(mut guard) = CACHED_APP_SETTINGS.lock() {
+        *guard = Some(loaded.clone());
     }
-    if let Ok(txt) = std::fs::read_to_string("settings.json") {
-        if let Ok(s) = serde_json::from_str::<AppSettings>(&txt) {
-            return s;
-        }
-    }
-    AppSettings::default()
+    loaded
 }
 
 pub fn save_app_settings(s: &AppSettings) {
+    if let Ok(mut guard) = CACHED_APP_SETTINGS.lock() {
+        *guard = Some(s.clone());
+    }
     let p = get_settings_path();
     if let Ok(txt) = serde_json::to_string_pretty(s) {
         let _ = std::fs::write(&p, &txt);
-        let _ = std::fs::write("settings.json", &txt);
     }
 }
 
@@ -130,15 +317,16 @@ pub fn is_server_alive(port: u16) -> bool {
 pub fn toggle_stream() -> bool {
     if let Ok(mut lock) = STREAM_CONTROLLER.lock() {
         if lock.is_none() {
-            *lock = Some(eq_apo_device::stream::StreamController::new());
+            *lock = Some(eq_apo_device::stream::StreamController::new_primary());
         }
         if let Some(ref mut ctrl) = *lock {
             if ctrl.is_active() {
                 ctrl.stop();
                 return false;
             } else {
-                let _ = ctrl.start("fifine".to_string(), "cable".to_string());
-                return true;
+                let settings = load_app_settings();
+                let (cap, ren) = resolve_stream_devices(&settings);
+                return ctrl.start(cap, ren).is_ok();
             }
         }
     }
@@ -147,12 +335,14 @@ pub fn toggle_stream() -> bool {
 
 pub fn restart_stream_bridge() {
     println!("[ResonaDSP Stream Bridge] Performing scheduled restart of WASAPI stream bridge...");
+    let settings = load_app_settings();
+    let (cap, ren) = resolve_stream_devices(&settings);
     if let Ok(mut lock) = STREAM_CONTROLLER.lock() {
         if let Some(ref mut ctrl) = *lock {
             ctrl.stop();
         }
-        let mut ctrl = eq_apo_device::stream::StreamController::new();
-        match ctrl.start("fifine".to_string(), "cable".to_string()) {
+        let mut ctrl = eq_apo_device::stream::StreamController::new_primary();
+        match ctrl.start(cap, ren) {
             Ok(_) => {
                 println!("[ResonaDSP Stream Bridge] WASAPI stream bridge successfully re-established!");
                 *lock = Some(ctrl);
@@ -194,21 +384,28 @@ pub fn start_embedded_server(port: u16) -> Result<(), String> {
     println!("  Local Studio:  http://127.0.0.1:{}", port);
     println!("===========================================================");
 
-    // Seed shared memory from config.txt initially
-    for path in &[r"d:\testik\config.txt", r"C:\Program Files\EqualizerAPO\config\config.txt", "config.txt"] {
-        if let Ok(txt) = std::fs::read_to_string(path) {
-            sync_config_to_shared_mem(&txt);
-            break;
+    // Start HTTP accept loop immediately so browser requests never wait on audio init
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            if let Ok(stream) = stream {
+                thread::spawn(|| handle_client(stream));
+            }
         }
-    }
+    });
 
-    // Auto-start live WASAPI stream bridge to Virtual Cable
+    // Background thread: seed shared memory, start WASAPI stream bridge, and restore monitoring
     thread::spawn(|| {
-        thread::sleep(Duration::from_millis(500));
+        if let Some(txt) = load_active_config_text() {
+            sync_config_to_shared_mem(&txt);
+        }
+
+        let saved_settings = load_app_settings();
+        let (stream_cap, stream_ren) = resolve_stream_devices(&saved_settings);
+
         let mut ctrl = eq_apo_device::stream::StreamController::new_primary();
-        match ctrl.start("fifine".to_string(), "cable".to_string()) {
+        match ctrl.start_deferred(stream_cap.clone(), stream_ren.clone()) {
             Ok(_) => {
-                println!("[ResonaDSP Stream Bridge] Real-time audio bridge (fifine SC3 -> VB-Audio Cable) is ACTIVE!");
+                println!("[ResonaDSP Stream Bridge] Real-time audio bridge ({} -> {}) is ACTIVE!", stream_cap, stream_ren);
                 if let Ok(mut lock) = STREAM_CONTROLLER.lock() {
                     *lock = Some(ctrl);
                 }
@@ -217,52 +414,23 @@ pub fn start_embedded_server(port: u16) -> Result<(), String> {
                 println!("[ResonaDSP Stream Bridge] Info: Auto-bridge deferred: {:?}", e);
             }
         }
-    });
 
-    // Auto-restore saved headphone direct monitoring (sidetone)
-    let saved_settings = load_app_settings();
-    if let Ok(mut t_lock) = MONITOR_TARGET.lock() {
-        *t_lock = (saved_settings.monitor_capture.clone(), saved_settings.monitor_render.clone());
-    }
-    if saved_settings.monitor_active && !saved_settings.monitor_render.is_empty() {
-        let mut cap = saved_settings.monitor_capture.clone();
-        if cap.is_empty() {
-            for path in &[r"d:\testik\config.txt", r"C:\Program Files\EqualizerAPO\config\config.txt", "config.txt"] {
-                if let Ok(cfg_txt) = std::fs::read_to_string(path) {
-                    for line in cfg_txt.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("Device:") {
-                            if let Some(open) = trimmed.find('{') {
-                                if let Some(close) = trimmed.find('}') {
-                                    if close > open {
-                                        cap = trimmed[open..=close].to_string();
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !cap.is_empty() {
-                        break;
-                    }
-                }
-            }
+        // Auto-restore saved headphone direct monitoring (sidetone)
+        if let Ok(mut t_lock) = MONITOR_TARGET.lock() {
+            *t_lock = (saved_settings.monitor_capture.clone(), saved_settings.monitor_render.clone());
         }
-        if cap.is_empty() {
-            cap = "fifine".to_string();
-        }
-        let ren = saved_settings.monitor_render.clone();
-        let vol = saved_settings.monitor_volume;
+        if saved_settings.monitor_active && !saved_settings.monitor_render.is_empty() {
+            let cap = resolve_monitor_capture(&saved_settings);
+            let ren = saved_settings.monitor_render.clone();
+            let vol = saved_settings.monitor_volume;
 
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(800));
-            let mut ctrl = eq_apo_device::stream::StreamController::new();
-            ctrl.set_volume(vol);
-            match ctrl.start(cap.clone(), ren.clone()) {
+            let mut mon_ctrl = eq_apo_device::stream::StreamController::new();
+            mon_ctrl.set_volume(vol);
+            match mon_ctrl.start_deferred(cap.clone(), ren.clone()) {
                 Ok(_) => {
                     println!("[ResonaDSP Monitor] Restored active direct monitoring ({} -> {}) at volume {:.0}%!", cap, ren, vol * 100.0);
                     if let Ok(mut lock) = MONITOR_CONTROLLER.lock() {
-                        *lock = Some(ctrl);
+                        *lock = Some(mon_ctrl);
                     }
                     if let Ok(mut t_lock) = MONITOR_TARGET.lock() {
                         *t_lock = (cap, ren);
@@ -271,14 +439,6 @@ pub fn start_embedded_server(port: u16) -> Result<(), String> {
                 Err(e) => {
                     println!("[ResonaDSP Monitor] Direct monitor auto-restore deferred: {:?}", e);
                 }
-            }
-        });
-    }
-
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            if let Ok(stream) = stream {
-                thread::spawn(|| handle_client(stream));
             }
         }
     });
@@ -294,6 +454,7 @@ static CACHED_LIVE_SHM: Mutex<Option<SendSharedMem>> = Mutex::new(None);
 #[derive(Clone)]
 struct CachedAsset {
     modified: Option<SystemTime>,
+    checked_at: Instant,
     bytes: Vec<u8>,
     etag: String,
 }
@@ -327,11 +488,21 @@ fn static_asset_spec(path: &str) -> Option<(&'static str, &'static [u8], &'stati
 }
 
 fn get_cached_static_asset(disk_path: &'static str, fallback: &'static [u8]) -> CachedAsset {
-    let disk_mod = std::fs::metadata(disk_path).and_then(|m| m.modified()).ok();
+    let now = Instant::now();
     let cache = STATIC_ASSET_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some(entry) = guard.get(disk_path) {
+            if now.duration_since(entry.checked_at) < Duration::from_secs(2) {
+                return entry.clone();
+            }
+        }
+    }
+
+    let disk_mod = std::fs::metadata(disk_path).and_then(|m| m.modified()).ok();
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(entry) = guard.get_mut(disk_path) {
             if entry.modified == disk_mod {
+                entry.checked_at = now;
                 return entry.clone();
             }
         }
@@ -341,6 +512,7 @@ fn get_cached_static_asset(disk_path: &'static str, fallback: &'static [u8]) -> 
     let etag = compute_etag(&bytes);
     let asset = CachedAsset {
         modified: disk_mod,
+        checked_at: now,
         bytes,
         etag,
     };
@@ -351,11 +523,12 @@ fn get_cached_static_asset(disk_path: &'static str, fallback: &'static [u8]) -> 
 }
 
 fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
-    for i in 0..buf.len() {
-        if i + 4 <= buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+    let len = buf.len();
+    for i in 0..len {
+        if buf[i] == b'\r' && i + 4 <= len && &buf[i..i + 4] == b"\r\n\r\n" {
             return Some((i, 4));
         }
-        if i + 2 <= buf.len() && &buf[i..i + 2] == b"\n\n" {
+        if buf[i] == b'\n' && i + 2 <= len && buf[i + 1] == b'\n' {
             return Some((i, 2));
         }
     }
@@ -385,7 +558,7 @@ fn handle_client(mut tcp_stream: TcpStream) {
                 if let Some((pos, sl)) = find_header_end(&req_buf) {
                     header_end_pos = Some(pos);
                     sep_len = sl;
-                    let header_str = String::from_utf8_lossy(&req_buf[..pos]);
+                    let header_str = std::str::from_utf8(&req_buf[..pos]).unwrap_or("");
                     for line in header_str.lines() {
                         if let Some((k, v)) = line.split_once(':') {
                             if k.trim().eq_ignore_ascii_case("content-length") {
@@ -418,17 +591,17 @@ fn handle_client(mut tcp_stream: TcpStream) {
         let body_start = header_end + sep_len;
         let msg_end = (body_start + content_length).min(req_buf.len());
 
-        let (method, raw_path, http_ver, conn_close, req_etag) = {
-            let req_headers = String::from_utf8_lossy(&req_buf[..header_end]);
+        let (method, raw_path, path, keep_alive, req_etag_eq) = {
+            let req_headers = std::str::from_utf8(&req_buf[..header_end]).unwrap_or("");
             let mut lines = req_headers.lines();
             let first_line = lines.next().unwrap_or("");
             let mut parts = first_line.split_whitespace();
-            let method = parts.next().unwrap_or("").to_string();
-            let raw_path = parts.next().unwrap_or("").to_string();
-            let http_ver = parts.next().unwrap_or("HTTP/1.1").to_string();
+            let method = parts.next().unwrap_or("");
+            let raw_path = parts.next().unwrap_or("");
+            let http_ver = parts.next().unwrap_or("HTTP/1.1");
 
             let mut conn_close = false;
-            let mut etag_opt = None;
+            let mut etag_opt: Option<&str> = None;
             for line in lines {
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim();
@@ -436,45 +609,128 @@ fn handle_client(mut tcp_stream: TcpStream) {
                     if key.eq_ignore_ascii_case("connection") && val.eq_ignore_ascii_case("close") {
                         conn_close = true;
                     } else if key.eq_ignore_ascii_case("if-none-match") {
-                        etag_opt = Some(val.to_string());
+                        etag_opt = Some(val);
                     }
                 }
             }
-            (method, raw_path, http_ver, conn_close, etag_opt)
+
+            if method.is_empty() || raw_path.is_empty() {
+                req_buf.drain(..msg_end);
+                break;
+            }
+
+            let path = raw_path.split('?').next().unwrap_or(raw_path);
+            let force_close = path == "/api/exit" || path == "/api/app/quit" || path == "/api/window/close";
+            let keep_alive = http_ver.eq_ignore_ascii_case("HTTP/1.1") && !conn_close && !force_close;
+
+            let static_handled = if (method == "GET" || method == "HEAD") && static_asset_spec(path).is_some() {
+                let (disk_path, fallback, content_type, immutable) = static_asset_spec(path).unwrap();
+                let asset = get_cached_static_asset(disk_path, fallback);
+                let mut stream = HttpStream {
+                    inner: &mut tcp_stream,
+                    keep_alive,
+                };
+                if etag_opt == Some(asset.etag.as_str()) {
+                    respond_304(&mut stream, &asset.etag, immutable);
+                } else {
+                    let body_to_send = if method == "HEAD" { &[][..] } else { asset.bytes.as_slice() };
+                    respond_static(&mut stream, content_type, &asset.etag, immutable, body_to_send);
+                }
+                true
+            } else {
+                false
+            };
+
+            (
+                method.to_string(),
+                raw_path.to_string(),
+                path.to_string(),
+                keep_alive,
+                static_handled,
+            )
         };
 
-        let body_str = String::from_utf8_lossy(&req_buf[body_start..msg_end]).to_string();
+        let body_str = if req_etag_eq || content_length == 0 {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&req_buf[body_start..msg_end]).to_string()
+        };
         req_buf.drain(..msg_end);
 
-        if method.is_empty() || raw_path.is_empty() {
-            break;
-        }
-
-        let path = raw_path.split('?').next().unwrap_or(raw_path.as_str()).to_string();
-        let force_close = path == "/api/exit" || path == "/api/app/quit" || path == "/api/window/close";
-        let keep_alive = http_ver.eq_ignore_ascii_case("HTTP/1.1") && !conn_close && !force_close;
-
-        let mut stream = HttpStream {
-            inner: &mut tcp_stream,
-            keep_alive,
-        };
-
-        if (method == "GET" || method == "HEAD") && static_asset_spec(&path).is_some() {
-            let (disk_path, fallback, content_type, immutable) = static_asset_spec(&path).unwrap();
-            let asset = get_cached_static_asset(disk_path, fallback);
-            if req_etag.as_deref() == Some(asset.etag.as_str()) {
-                respond_304(&mut stream, &asset.etag, immutable);
-            } else {
-                let body_to_send = if method == "HEAD" { &[][..] } else { asset.bytes.as_slice() };
-                respond_static(&mut stream, content_type, &asset.etag, immutable, body_to_send);
-            }
-        } else {
+        if !req_etag_eq {
+            let mut stream = HttpStream {
+                inner: &mut tcp_stream,
+                keep_alive,
+            };
             dispatch_http_request(&mut stream, &method, &raw_path, &path, body_str);
         }
 
         if !keep_alive {
             break;
         }
+    }
+}
+
+fn handle_control_route(stream: &mut HttpStream<'_>, raw_path: &str, path: &str) -> bool {
+    match path {
+        "/api/app/quit" | "/api/exit" => {
+            println!("[ResonaDSP] Graceful shutdown requested. Stopping audio streams, closing GUI, and exiting...");
+            respond_ok(stream, "application/json", b"{\"status\":\"quitting\"}");
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                crate::shutdown_application();
+            });
+            true
+        }
+        "/api/window/hide" => {
+            crate::window_manager::hide_window();
+            respond_ok(stream, "application/json", b"{\"status\":\"hidden_to_tray\"}");
+            true
+        }
+        "/api/window/show" => {
+            if !crate::window_manager::focus_existing_window() {
+                crate::open_or_focus_editor();
+            }
+            respond_ok(stream, "application/json", b"{\"status\":\"shown\"}");
+            true
+        }
+        "/api/window/minimize" => {
+            crate::window_manager::minimize_window();
+            respond_ok(stream, "application/json", b"{\"status\":\"minimized\"}");
+            true
+        }
+        "/api/window/maximize" => {
+            crate::window_manager::toggle_maximize_window();
+            respond_ok(stream, "application/json", b"{\"status\":\"maximized_toggled\"}");
+            true
+        }
+        "/api/window/move" => {
+            if let Some(query) = raw_path.split('?').nth(1) {
+                let mut dx = 0;
+                let mut dy = 0;
+                for pair in query.split('&') {
+                    let mut parts = pair.split('=');
+                    if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                        if k == "dx" { dx = v.parse::<i32>().unwrap_or(0); }
+                        if k == "dy" { dy = v.parse::<i32>().unwrap_or(0); }
+                    }
+                }
+                if dx != 0 || dy != 0 {
+                    crate::window_manager::move_window_by(dx, dy);
+                }
+            }
+            respond_ok(stream, "application/json", b"{\"status\":\"moved\"}");
+            true
+        }
+        "/api/window/close" => {
+            respond_ok(stream, "application/json", b"{\"status\":\"closing\"}");
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                crate::window_manager::close_window();
+            });
+            true
+        }
+        _ => false,
     }
 }
 
@@ -485,63 +741,11 @@ fn dispatch_http_request(
     path: &str,
     body_str: String,
 ) {
+    if (method == "GET" || method == "HEAD" || method == "POST") && handle_control_route(&mut stream, raw_path, path) {
+        return;
+    }
     if method == "GET" || method == "HEAD" {
         match path {
-            "/api/app/quit" | "/api/exit" => {
-                if let Ok(mut lock) = STREAM_CONTROLLER.lock() {
-                    if let Some(ref mut ctrl) = *lock {
-                        ctrl.stop();
-                    }
-                }
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"quitting\"}");
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    crate::window_manager::kill_app_browser_processes();
-                    std::process::exit(0);
-                });
-            }
-            "/api/window/hide" => {
-                crate::window_manager::hide_window();
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"hidden_to_tray\"}");
-            }
-            "/api/window/show" => {
-                if !crate::window_manager::focus_existing_window() {
-                    crate::open_or_focus_editor();
-                }
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"shown\"}");
-            }
-            "/api/window/minimize" => {
-                crate::window_manager::minimize_window();
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"minimized\"}");
-            }
-            "/api/window/maximize" => {
-                crate::window_manager::toggle_maximize_window();
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"maximized_toggled\"}");
-            }
-            "/api/window/move" => {
-                if let Some(query) = raw_path.split('?').nth(1) {
-                    let mut dx = 0;
-                    let mut dy = 0;
-                    for pair in query.split('&') {
-                        let mut parts = pair.split('=');
-                        if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-                            if k == "dx" { dx = v.parse::<i32>().unwrap_or(0); }
-                            if k == "dy" { dy = v.parse::<i32>().unwrap_or(0); }
-                        }
-                    }
-                    if dx != 0 || dy != 0 {
-                        crate::window_manager::move_window_by(dx, dy);
-                    }
-                }
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"moved\"}");
-            }
-            "/api/window/close" => {
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"closing\"}");
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    crate::window_manager::close_window();
-                });
-            }
             "/api/devices" => {
                 let cached = {
                     if let Ok(lock) = CACHED_DEVICES.lock() {
@@ -589,16 +793,31 @@ fn dispatch_http_request(
                     .and_then(|s| s.to_str())
                     .unwrap_or("config.txt");
 
-                let apo_path = format!("C:\\Program Files\\EqualizerAPO\\config\\{}", clean_name);
-                let content = std::fs::read_to_string(&apo_path)
-                    .or_else(|_| std::fs::read_to_string(clean_name))
-                    .or_else(|_| std::fs::read_to_string(&requested_file))
-                    .unwrap_or_default();
+                let content = read_config_file(clean_name, &requested_file);
                 let resp = serde_json::json!({ "config": content, "filename": clean_name }).to_string();
                 respond_ok(&mut stream, "application/json", resp.as_bytes());
             }
             "/api/live-status" => {
-                let mut resp_str: Option<String> = None;
+                #[derive(serde::Serialize)]
+                struct LiveStatusPayload<'a> {
+                    active: bool,
+                    heartbeat: u64,
+                    in_peak_db: f32,
+                    out_peak_db: f32,
+                    preamp_gain_db: f32,
+                    sample_rate: u32,
+                    channels: u32,
+                    speech_prob: f32,
+                    rnnoise_enabled: bool,
+                    rnnoise_strength: f32,
+                    ai_engine_mode: u32,
+                    ai_lsnr_db: f32,
+                    spectrum: &'a [f32],
+                }
+
+                const ZERO_SPECTRUM: [f32; 32] = [0.0; 32];
+                let mut json_buf = Vec::with_capacity(512);
+                let mut serialized = false;
 
                 if let Ok(mut guard) = CACHED_LIVE_SHM.lock() {
                     if guard.is_none() {
@@ -609,43 +828,46 @@ fn dispatch_http_request(
                     if let Some(ref cached) = *guard {
                         unsafe {
                             let sm = &*cached.0.ptr;
-                            let resp = serde_json::json!({
-                                "active": sm.heartbeat > 0,
-                                "heartbeat": sm.heartbeat,
-                                "in_peak_db": sm.input_peak_db,
-                                "out_peak_db": sm.output_peak_db,
-                                "preamp_gain_db": sm.preamp_gain_db,
-                                "sample_rate": sm.sample_rate,
-                                "channels": sm.channels,
-                                "speech_prob": sm.speech_prob,
-                                "rnnoise_enabled": sm.rnnoise_enabled != 0,
-                                "rnnoise_strength": sm.rnnoise_strength,
-                                "ai_engine_mode": sm.ai_engine_mode,
-                                "ai_lsnr_db": sm.ai_lsnr_db,
-                                "spectrum": &sm.spectrum_bins[..],
-                            });
-                            resp_str = Some(resp.to_string());
+                            let payload = LiveStatusPayload {
+                                active: sm.heartbeat > 0,
+                                heartbeat: sm.heartbeat,
+                                in_peak_db: sm.input_peak_db,
+                                out_peak_db: sm.output_peak_db,
+                                preamp_gain_db: sm.preamp_gain_db,
+                                sample_rate: sm.sample_rate,
+                                channels: sm.channels,
+                                speech_prob: sm.speech_prob,
+                                rnnoise_enabled: sm.rnnoise_enabled != 0,
+                                rnnoise_strength: sm.rnnoise_strength,
+                                ai_engine_mode: sm.ai_engine_mode,
+                                ai_lsnr_db: sm.ai_lsnr_db,
+                                spectrum: &sm.spectrum_bins[..],
+                            };
+                            serialized = serde_json::to_writer(&mut json_buf, &payload).is_ok();
                         }
                     }
                 }
 
-                let json_bytes = resp_str.unwrap_or_else(|| {
-                    serde_json::json!({
-                        "active": false,
-                        "heartbeat": 0,
-                        "in_peak_db": -96.0,
-                        "out_peak_db": -96.0,
-                        "preamp_gain_db": 0.0,
-                        "speech_prob": 0.0,
-                        "rnnoise_enabled": false,
-                        "rnnoise_strength": 1.0,
-                        "ai_engine_mode": 0,
-                        "ai_lsnr_db": -15.0,
-                        "spectrum": vec![0.0f32; 32],
-                    })
-                    .to_string()
-                });
-                respond_ok(&mut stream, "application/json", json_bytes.as_bytes());
+                if !serialized {
+                    json_buf.clear();
+                    let payload = LiveStatusPayload {
+                        active: false,
+                        heartbeat: 0,
+                        in_peak_db: -96.0,
+                        out_peak_db: -96.0,
+                        preamp_gain_db: 0.0,
+                        sample_rate: 48000,
+                        channels: 2,
+                        speech_prob: 0.0,
+                        rnnoise_enabled: false,
+                        rnnoise_strength: 1.0,
+                        ai_engine_mode: 0,
+                        ai_lsnr_db: -15.0,
+                        spectrum: &ZERO_SPECTRUM,
+                    };
+                    let _ = serde_json::to_writer(&mut json_buf, &payload);
+                }
+                respond_ok(&mut stream, "application/json", &json_buf);
             }
             "/api/autostart" => {
                 let enabled = check_autostart_status();
@@ -746,10 +968,11 @@ fn dispatch_http_request(
                     .ok()
                     .and_then(|p| p.parent().map(|p| p.to_string_lossy().to_string()))
                     .unwrap_or_else(|| ".".to_string());
-                let vst_dir = if std::path::Path::new(r"D:\testik\vst_plugins").exists() {
-                    r"D:\testik\vst_plugins\".to_string()
+                let exe_vst = format!("{}\\vst_plugins\\", exe_dir.trim_end_matches('\\'));
+                let vst_dir = if std::path::Path::new(&exe_vst).exists() {
+                    exe_vst
                 } else {
-                    format!("{}\\vst_plugins\\", exe_dir.trim_end_matches('\\'))
+                    "vst_plugins\\".to_string()
                 };
                 let resp = serde_json::json!({
                     "app_dir": exe_dir,
@@ -762,45 +985,6 @@ fn dispatch_http_request(
         }
     } else if method == "POST" {
         match path {
-            "/api/exit" | "/api/app/quit" => {
-                println!("[ResonaDSP] Graceful shutdown requested. Stopping audio streams, closing GUI, and exiting...");
-                if let Ok(mut lock) = STREAM_CONTROLLER.lock() {
-                    if let Some(ref mut ctrl) = *lock {
-                        ctrl.stop();
-                    }
-                }
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"quitting\"}");
-                thread::spawn(|| {
-                    thread::sleep(Duration::from_millis(100));
-                    crate::window_manager::kill_app_browser_processes();
-                    std::process::exit(0);
-                });
-            }
-            "/api/window/hide" => {
-                crate::window_manager::hide_window();
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"hidden_to_tray\"}");
-            }
-            "/api/window/show" => {
-                if !crate::window_manager::focus_existing_window() {
-                    crate::open_or_focus_editor();
-                }
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"shown\"}");
-            }
-            "/api/window/minimize" => {
-                crate::window_manager::minimize_window();
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"minimized\"}");
-            }
-            "/api/window/maximize" => {
-                crate::window_manager::toggle_maximize_window();
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"maximized_toggled\"}");
-            }
-            "/api/window/close" => {
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"closing\"}");
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    crate::window_manager::close_window();
-                });
-            }
             "/api/autostart" => {
                 let mut enable = false;
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_str) {
@@ -814,17 +998,30 @@ fn dispatch_http_request(
             }
             "/api/elevate" => {
                 println!("[ResonaDSP] Requesting UAC Administrator elevation...");
+                let mut elevated_started = false;
                 if let Ok(exe) = std::env::current_exe() {
-                    let exe_str = exe.to_string_lossy().to_string();
-                    let _ = std::process::Command::new("powershell")
-                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &format!("Start-Process '{}' -Verb RunAs", exe_str)])
-                        .spawn();
-                    thread::spawn(|| {
-                        thread::sleep(Duration::from_millis(250));
-                        std::process::exit(0);
-                    });
+                    let exe_escaped = exe.to_string_lossy().replace("'", "''");
+                    let ps_cmd = format!(
+                        "try {{ $p = Start-Process -FilePath '{}' -ArgumentList '--wait-exit' -Verb RunAs -PassThru -ErrorAction Stop; if ($p) {{ exit 0 }} else {{ exit 1 }} }} catch {{ exit 1 }}",
+                        exe_escaped
+                    );
+                    if let Ok(status) = std::process::Command::new("powershell")
+                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status()
+                    {
+                        elevated_started = status.success();
+                    }
                 }
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"elevating\"}");
+                if elevated_started {
+                    respond_ok(&mut stream, "application/json", b"{\"status\":\"elevating\"}");
+                    thread::spawn(|| {
+                        thread::sleep(Duration::from_millis(150));
+                        crate::shutdown_application();
+                    });
+                } else {
+                    respond_ok(&mut stream, "application/json", b"{\"status\":\"cancelled\"}");
+                }
             }
             "/api/save" => {
                 let (config_content, target_filename) = if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_str) {
@@ -843,33 +1040,29 @@ fn dispatch_http_request(
                 let is_primary = clean_name.eq_ignore_ascii_case("config.txt");
 
                 if is_primary {
-                    let main_path = "C:\\Program Files\\EqualizerAPO\\config\\config.txt";
-                    let backup_path = "config.txt";
-                    let _ = std::fs::write(backup_path, &config_content);
                     sync_config_to_shared_mem(&config_content);
-
-                    match std::fs::write(main_path, &config_content) {
-                        Ok(_) => {
-                            println!("[ResonaDSP] Primary configuration successfully synced to {}", main_path);
-                            respond_ok(&mut stream, "application/json", b"{\"status\":\"saved\",\"target\":\"config.txt\"}");
-                        }
-                        Err(e) => {
-                            eprintln!("[ResonaDSP] Warning writing to {}: {}", main_path, e);
-                            let err_resp = format!("{{\"status\":\"saved_local\",\"target\":\"config.txt\",\"warning\":\"{}\"}}", e);
-                            respond_ok(&mut stream, "application/json", err_resp.as_bytes());
-                        }
+                    let (apo_saved, apo_err) = write_config_to_app_locations("config.txt", &config_content);
+                    if apo_saved {
+                        println!("[ResonaDSP] Primary configuration successfully synced to EqualizerAPO");
+                        respond_ok(&mut stream, "application/json", b"{\"status\":\"saved\",\"target\":\"config.txt\"}");
+                    } else {
+                        let warn_msg = apo_err.unwrap_or_default();
+                        eprintln!("[ResonaDSP] Warning writing to EqualizerAPO config.txt: {}", warn_msg);
+                        let resp = serde_json::json!({
+                            "status": "saved_local",
+                            "target": "config.txt",
+                            "warning": warn_msg
+                        }).to_string();
+                        respond_ok(&mut stream, "application/json", resp.as_bytes());
                     }
                 } else {
-                    // Separate preset/include file: save to local and APO directories
-                    let _ = std::fs::write(clean_name, &config_content);
-                    let apo_preset_path = format!("C:\\Program Files\\EqualizerAPO\\config\\{}", clean_name);
-                    let apo_saved = std::fs::write(&apo_preset_path, &config_content).is_ok();
+                    // Separate preset/include file: save to all config locations
+                    let (apo_saved, _) = write_config_to_app_locations(clean_name, &config_content);
                     println!("[ResonaDSP] Preset/Include '{}' saved (APO target synced: {})", clean_name, apo_saved);
 
                     // Real-time audio engine update:
-                    // If config.txt includes this preset, sync the updated config.txt (with newly saved preset expanded)!
-                    // Otherwise, sync the active preset being tweaked directly to shared memory!
-                    let active_sound_config = if let Ok(main_txt) = std::fs::read_to_string(r"C:\Program Files\EqualizerAPO\config\config.txt").or_else(|_| std::fs::read_to_string("config.txt")) {
+                    // If active config.txt includes this preset, sync the updated config.txt (with newly saved preset expanded)!
+                    let active_sound_config = if let Some(main_txt) = load_active_config_text() {
                         if main_txt.to_lowercase().contains(&clean_name.to_lowercase()) {
                             main_txt
                         } else {
@@ -904,27 +1097,42 @@ fn dispatch_http_request(
                 respond_ok(&mut stream, "application/json", b"{\"status\":\"triggered\"}");
             }
             "/api/stream/start" => {
-                let mut cap = "Microphone".to_string();
-                let mut ren = "cable".to_string();
+                let mut settings = load_app_settings();
+                let (mut cap, mut ren) = resolve_stream_devices(&settings);
 
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_str) {
                     if let Some(c) = val.get("capture").and_then(|s| s.as_str()) {
-                        if !c.trim().is_empty() { cap = c.to_string(); }
+                        if !c.trim().is_empty() {
+                            cap = c.trim().to_string();
+                            settings.stream_capture = cap.clone();
+                        }
                     }
                     if let Some(r) = val.get("render").and_then(|s| s.as_str()) {
-                        if !r.trim().is_empty() { ren = r.to_string(); }
+                        if !r.trim().is_empty() {
+                            ren = r.trim().to_string();
+                            settings.stream_render = ren.clone();
+                        }
                     }
                 }
+                save_app_settings(&settings);
 
+                let mut start_err: Option<String> = None;
                 if let Ok(mut lock) = STREAM_CONTROLLER.lock() {
                     if lock.is_none() {
                         *lock = Some(eq_apo_device::stream::StreamController::new_primary());
                     }
                     if let Some(ref mut ctrl) = *lock {
-                        let _ = ctrl.start(cap, ren);
+                        if let Err(e) = ctrl.start(cap, ren) {
+                            start_err = Some(e.message().to_string());
+                        }
                     }
                 }
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"started\"}");
+                if let Some(err) = start_err {
+                    let resp = serde_json::json!({ "status": "error", "active": false, "error": err }).to_string();
+                    respond_ok(&mut stream, "application/json", resp.as_bytes());
+                } else {
+                    respond_ok(&mut stream, "application/json", b"{\"status\":\"started\",\"active\":true}");
+                }
             }
             "/api/stream/stop" => {
                 if let Ok(mut lock) = STREAM_CONTROLLER.lock() {
@@ -935,23 +1143,37 @@ fn dispatch_http_request(
                 respond_ok(&mut stream, "application/json", b"{\"status\":\"stopped\"}");
             }
             "/api/stream/toggle" => {
+                let settings = load_app_settings();
+                let (cap, ren) = resolve_stream_devices(&settings);
                 let mut is_active = false;
+                let mut err_msg: Option<String> = None;
                 if let Ok(mut lock) = STREAM_CONTROLLER.lock() {
                     if let Some(ref mut ctrl) = *lock {
                         if ctrl.is_active() {
                             ctrl.stop();
                         } else {
-                            let _ = ctrl.start("Microphone".to_string(), "cable".to_string());
-                            is_active = true;
+                            match ctrl.start(cap, ren) {
+                                Ok(_) => is_active = true,
+                                Err(e) => err_msg = Some(e.message().to_string()),
+                            }
                         }
                     } else {
                         let mut new_ctrl = eq_apo_device::stream::StreamController::new_primary();
-                        let _ = new_ctrl.start("Microphone".to_string(), "cable".to_string());
-                        is_active = true;
-                        *lock = Some(new_ctrl);
+                        match new_ctrl.start(cap, ren) {
+                            Ok(_) => {
+                                is_active = true;
+                                *lock = Some(new_ctrl);
+                            }
+                            Err(e) => err_msg = Some(e.message().to_string()),
+                        }
                     }
                 }
-                let resp = format!("{{\"status\":\"{}\",\"active\":{},\"stream_active\":{}}}", if is_active { "started" } else { "stopped" }, is_active, is_active);
+                let resp = serde_json::json!({
+                    "status": if err_msg.is_some() { "error" } else if is_active { "started" } else { "stopped" },
+                    "active": is_active,
+                    "stream_active": is_active,
+                    "error": err_msg
+                }).to_string();
                 respond_ok(&mut stream, "application/json", resp.as_bytes());
             }
             "/api/monitor/start" => {
@@ -967,10 +1189,7 @@ fn dispatch_http_request(
                     }
                 }
 
-                if let Ok(mut t_lock) = MONITOR_TARGET.lock() {
-                    *t_lock = (cap.clone(), ren.clone());
-                }
-
+                let mut start_err: Option<String> = None;
                 if let Ok(mut lock) = MONITOR_CONTROLLER.lock() {
                     if lock.is_none() {
                         *lock = Some(eq_apo_device::stream::StreamController::new());
@@ -978,16 +1197,25 @@ fn dispatch_http_request(
                     if let Some(ref mut ctrl) = *lock {
                         let settings = load_app_settings();
                         ctrl.set_volume(settings.monitor_volume);
-                        let _ = ctrl.start(cap.clone(), ren.clone());
+                        if let Err(e) = ctrl.start(cap.clone(), ren.clone()) {
+                            start_err = Some(e.message().to_string());
+                        }
                     }
                 }
-                let mut settings = load_app_settings();
-                settings.monitor_active = true;
-                settings.monitor_capture = cap.clone();
-                settings.monitor_render = ren.clone();
-                save_app_settings(&settings);
-
-                respond_ok(&mut stream, "application/json", b"{\"status\":\"started\",\"active\":true}");
+                if let Some(err) = start_err {
+                    let resp = serde_json::json!({ "status": "error", "active": false, "error": err }).to_string();
+                    respond_ok(&mut stream, "application/json", resp.as_bytes());
+                } else {
+                    if let Ok(mut t_lock) = MONITOR_TARGET.lock() {
+                        *t_lock = (cap.clone(), ren.clone());
+                    }
+                    let mut settings = load_app_settings();
+                    settings.monitor_active = true;
+                    settings.monitor_capture = cap.clone();
+                    settings.monitor_render = ren.clone();
+                    save_app_settings(&settings);
+                    respond_ok(&mut stream, "application/json", b"{\"status\":\"started\",\"active\":true}");
+                }
             }
             "/api/monitor/stop" => {
                 if let Ok(mut lock) = MONITOR_CONTROLLER.lock() {
@@ -1042,32 +1270,12 @@ fn dispatch_http_request(
                 }
 
                 if cap.is_empty() {
-                    for path in &[r"d:\testik\config.txt", r"C:\Program Files\EqualizerAPO\config\config.txt", "config.txt"] {
-                        if let Ok(cfg_txt) = std::fs::read_to_string(path) {
-                            for line in cfg_txt.lines() {
-                                let trimmed = line.trim();
-                                if trimmed.starts_with("Device:") {
-                                    if let Some(open) = trimmed.find('{') {
-                                        if let Some(close) = trimmed.find('}') {
-                                            if close > open {
-                                                cap = trimmed[open..=close].to_string();
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !cap.is_empty() {
-                                break;
-                            }
-                        }
-                    }
-                    if cap.is_empty() {
-                        cap = "fifine".to_string();
-                    }
+                    let saved = load_app_settings();
+                    cap = resolve_monitor_capture(&saved);
                 }
 
                 let mut is_active = false;
+                let mut err_msg: Option<String> = None;
                 if let Ok(mut lock) = MONITOR_CONTROLLER.lock() {
                     let should_stop = match mode.as_str() {
                         "start" => false,
@@ -1110,26 +1318,32 @@ fn dispatch_http_request(
                         if let Some(ref mut ctrl) = *lock {
                             let mut settings = load_app_settings();
                             ctrl.set_volume(settings.monitor_volume);
-                            let _ = ctrl.start(cap.clone(), ren.clone());
-                            is_active = true;
-                            settings.monitor_active = true;
-                            settings.monitor_capture = cap.clone();
-                            settings.monitor_render = ren.clone();
-                            save_app_settings(&settings);
-                        }
-                        if let Ok(mut t_lock) = MONITOR_TARGET.lock() {
-                            *t_lock = (cap.clone(), ren.clone());
+                            match ctrl.start(cap.clone(), ren.clone()) {
+                                Ok(_) => {
+                                    is_active = true;
+                                    settings.monitor_active = true;
+                                    settings.monitor_capture = cap.clone();
+                                    settings.monitor_render = ren.clone();
+                                    save_app_settings(&settings);
+                                    if let Ok(mut t_lock) = MONITOR_TARGET.lock() {
+                                        *t_lock = (cap.clone(), ren.clone());
+                                    }
+                                }
+                                Err(e) => {
+                                    err_msg = Some(e.message().to_string());
+                                }
+                            }
                         }
                     }
                 }
 
-                let resp = format!(
-                    "{{\"status\":\"{}\",\"active\":{},\"capture\":{:?},\"render\":{:?}}}",
-                    if is_active { "started" } else { "stopped" },
-                    is_active,
-                    cap,
-                    ren
-                );
+                let resp = serde_json::json!({
+                    "status": if err_msg.is_some() { "error" } else if is_active { "started" } else { "stopped" },
+                    "active": is_active,
+                    "capture": cap,
+                    "render": ren,
+                    "error": err_msg
+                }).to_string();
                 respond_ok(&mut stream, "application/json", resp.as_bytes());
             }
             p if p.starts_with("/api/monitor/volume") => {
@@ -1227,8 +1441,8 @@ fn dispatch_http_request(
                     let ep_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("Capture");
                     let endpoints = devices::enumerate_endpoints(ep_type);
                     if let Some(ep) = endpoints.iter().find(|e| e.guid.eq_ignore_ascii_case(guid)) {
-                        let out_dir = std::path::Path::new(r"d:\testik\replica");
-                        if let Ok(p) = devices::create_registry_backup(ep, out_dir) {
+                        let out_dir = get_backups_dir();
+                        if let Ok(p) = devices::create_registry_backup(ep, &out_dir) {
                             backup_path = p;
                         }
                     }
@@ -1290,6 +1504,20 @@ fn dispatch_http_request(
                     });
                 }
             }
+            "/api/language" => {
+                let mut lang = "ru".to_string();
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                    if let Some(l) = val.get("language").or_else(|| val.get("lang")).and_then(|s| s.as_str()) {
+                        lang = if l.eq_ignore_ascii_case("en") { "en".to_string() } else { "ru".to_string() };
+                    }
+                }
+                let mut settings = load_app_settings();
+                settings.language = lang.clone();
+                save_app_settings(&settings);
+                crate::tray::refresh_tray_tooltip();
+                let resp = serde_json::json!({ "status": "ok", "language": lang }).to_string();
+                respond_ok(&mut stream, "application/json", resp.as_bytes());
+            }
             "/api/vbcable/install" => {
                 let res = crate::vbcable::launch_vbcable_installer();
                 let (status, msg) = match res {
@@ -1327,9 +1555,19 @@ fn sync_config_to_shared_mem(config_str: &str) {
                 sm.filter_count = 0;
 
                 let bytes = expanded.as_bytes();
-                let len = bytes.len().min(sm.config_bytes.len());
-                sm.config_bytes[..len].copy_from_slice(&bytes[..len]);
-                sm.config_len = len as u32;
+                if bytes.len() > sm.config_bytes.len() {
+                    eprintln!(
+                        "[ResonaDSP SharedMem] Config ({} bytes) exceeds {} byte limit; using packed filters + file fallback.",
+                        bytes.len(),
+                        sm.config_bytes.len()
+                    );
+                    sm.config_len = 0;
+                    sm.config_truncated = 1;
+                } else {
+                    sm.config_bytes[..bytes.len()].copy_from_slice(bytes);
+                    sm.config_len = bytes.len() as u32;
+                    sm.config_truncated = 0;
+                }
 
                 for directive in &config.directives {
                     match directive {
@@ -1379,8 +1617,11 @@ fn write_http_reply(
     etag: Option<&str>,
     body: &[u8],
 ) {
+    use std::fmt::Write as _;
     let conn = if stream.keep_alive { "keep-alive" } else { "close" };
-    let mut header = format!(
+    let mut header = String::with_capacity(256);
+    let _ = write!(
+        header,
         "HTTP/1.1 {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: {}\r\n",
         status,
         body.len(),
@@ -1388,18 +1629,24 @@ fn write_http_reply(
         conn
     );
     if let Some(ct) = content_type {
-        header.push_str(&format!("Content-Type: {}\r\n", ct));
+        let _ = write!(header, "Content-Type: {}\r\n", ct);
     }
     if let Some(tag) = etag {
-        header.push_str(&format!("ETag: {}\r\n", tag));
+        let _ = write!(header, "ETag: {}\r\n", tag);
     }
     header.push_str("\r\n");
 
-    let _ = stream.inner.write_all(header.as_bytes());
-    if !body.is_empty() {
+    if body.is_empty() {
+        let _ = stream.inner.write_all(header.as_bytes());
+    } else if body.len() <= 16384 {
+        let mut combined = Vec::with_capacity(header.len() + body.len());
+        combined.extend_from_slice(header.as_bytes());
+        combined.extend_from_slice(body);
+        let _ = stream.inner.write_all(&combined);
+    } else {
+        let _ = stream.inner.write_all(header.as_bytes());
         let _ = stream.inner.write_all(body);
     }
-    let _ = stream.inner.flush();
 }
 
 fn respond_static(
@@ -1474,6 +1721,27 @@ pub fn check_autostart_status() -> bool {
     }
 }
 
+pub fn migrate_autostart_flag() {
+    if let Ok(out) = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "EqualizerFDCraft"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if !stdout.contains("--minimized") {
+                if let Ok(exe) = std::env::current_exe() {
+                    let exe_str = exe.to_string_lossy().to_string();
+                    let _ = std::process::Command::new("reg")
+                        .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "EqualizerFDCraft", "/t", "REG_SZ", "/d", &format!("\"{}\" --minimized", exe_str), "/f"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status();
+                }
+            }
+        }
+    }
+}
+
 pub fn set_autostart_status(enable: bool) -> bool {
     if enable {
         if let Ok(exe) = std::env::current_exe() {
@@ -1485,9 +1753,9 @@ pub fn set_autostart_status(enable: bool) -> bool {
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
 
-            // 2. Register in HKCU Run as backup
+            // 2. Register in HKCU Run as backup (start minimized in tray)
             let _ = std::process::Command::new("reg")
-                .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "EqualizerFDCraft", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe_str), "/f"])
+                .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "EqualizerFDCraft", "/t", "REG_SZ", "/d", &format!("\"{}\" --minimized", exe_str), "/f"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
 
@@ -1533,6 +1801,7 @@ pub fn set_autostart_status(enable: bool) -> bool {
   <Actions Context="Author">
     <Exec>
       <Command>{}</Command>
+      <Arguments>--minimized</Arguments>
     </Exec>
   </Actions>
 </Task>"#, exe_str);
@@ -1588,5 +1857,32 @@ pub fn set_autostart_status(enable: bool) -> bool {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         res.map(|s| s.success()).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_device_from_config_guid_and_name() {
+        let cfg_guid = "Device: \"Microphone (fifine SC3)\" {7da7fc22-59d9-45e2-b9ca-6c007f3faabe}\nPreamp: 0 dB\n";
+        assert_eq!(
+            extract_device_from_config(cfg_guid).as_deref(),
+            Some("{7da7fc22-59d9-45e2-b9ca-6c007f3faabe}")
+        );
+
+        let cfg_name = "Device: \"USB Mic\"\nFilter: ON PK Fc 1000 Hz Gain 2 dB Q 1.0\n";
+        assert_eq!(extract_device_from_config(cfg_name).as_deref(), Some("USB Mic"));
+    }
+
+    #[test]
+    fn test_resolve_stream_devices_uses_settings_first() {
+        let mut settings = AppSettings::default();
+        settings.stream_capture = "CustomMic".to_string();
+        settings.stream_render = "CustomCable".to_string();
+        let (cap, ren) = resolve_stream_devices(&settings);
+        assert_eq!(cap, "CustomMic");
+        assert_eq!(ren, "CustomCable");
     }
 }
